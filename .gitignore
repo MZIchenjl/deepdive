@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.deepdive_cache/
+artifacts/
+.DS_Store
