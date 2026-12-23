@@ -34,7 +34,11 @@ async def run_duplex_bare_test(
     driver: Literal["a", "b"],
     catalog_seed: str,
     target_seed: str | None,
-    num_targets: int,
+    num_targets: int | None,
+    min_targets: int = 2,
+    max_targets: int = 4,
+    min_qty: int = 1,
+    max_qty: int = 5,
     max_steps: int,
     max_width: int,
     overview_slices: int,
@@ -54,17 +58,27 @@ async def run_duplex_bare_test(
     enable_mic: bool,
 ) -> int:
     rng = random.Random(target_seed) if target_seed is not None else random.Random()
-    picked = rng.sample(CATALOG, k=num_targets)
-    target_names = [item["name"] for item in picked]
-    expected_total = sum(int(item["price"]) for item in picked)
-
-    goal_text = (
-        f"在当前网页中找出以下 {num_targets} 件商品并全部加入购物车："
-        f"{'、'.join(target_names)}。全部加购完成后，打开购物车去结算并完成支付，看到支付成功后再结束。"
+    lo_t = max(1, min(len(CATALOG), min_targets))
+    hi_t = max(lo_t, min(len(CATALOG), max_targets))
+    actual_num_targets = (
+        max(1, min(len(CATALOG), num_targets))
+        if num_targets is not None
+        else rng.randint(lo_t, hi_t)
     )
+    lo_q = max(1, min_qty)
+    hi_q = max(lo_q, max_qty)
+    picked = rng.sample(CATALOG, k=actual_num_targets)
+    target_plan: list[tuple[dict[str, Any], int]] = [(item, rng.randint(lo_q, hi_q)) for item in picked]
+    target_names = [item["name"] for item, _ in target_plan]
+    expected_qty_map: dict[str, int] = {item["name"]: qty for item, qty in target_plan}
+    expected_total = sum(int(item["price"]) * qty for item, qty in target_plan)
+    expected_total_units = sum(qty for _, qty in target_plan)
+    target_desc_list = [f"{item['name']} {qty}件" for item, qty in target_plan]
+
+    goal_text = f"购买以下商品并完成支付：{'、'.join(target_desc_list)}。"
 
     dual_mode = bool(model_b_id) and backend == "qwen"
-    pinned_banner = "  ·  ".join(target_names)
+    pinned_banner = "  ·  ".join(f"{item['name']} ×{qty}" for item, qty in target_plan)
 
     console.rule("[bold cyan]DeepDive Pure Full-Duplex Autonomous Control[/bold cyan]")
     console.print(f"Backend: [bold magenta]{backend}[/bold magenta]" + (f" ({duplex_mode})" if backend == "minicpmo" else ""))
@@ -78,7 +92,10 @@ async def run_duplex_bare_test(
         )
     else:
         console.print(f"Catalog Seed: [bold]{catalog_seed}[/bold] | Target Seed: [bold]{target_seed or 'random'}[/bold] | max_width={max_width}")
-    console.print(f"Randomly Selected Targets: [bold yellow]{' | '.join(target_names)}[/bold yellow] (expected ¥{expected_total})")
+    console.print(
+        f"Randomly Selected Targets ({actual_num_targets} kinds, {expected_total_units} pcs): "
+        f"[bold yellow]{' | '.join(target_desc_list)}[/bold yellow] (expected ¥{expected_total})"
+    )
 
     minicpm_server: MiniCPMODuplexAgentServer | None = None
     if backend == "minicpmo":
@@ -137,7 +154,10 @@ async def run_duplex_bare_test(
     pos_map = mall.get_positions_for_seed(catalog_seed, target_names)
     console.print(
         "  [dim]Ground-truth feed positions (20 items, 6/page, NOT given to AI): "
-        + ", ".join(f"{name}=#{pos}" for name, pos in sorted(pos_map.items(), key=lambda x: x[1]))
+        + ", ".join(
+            f"{name}×{expected_qty_map[name]}=#{pos}"
+            for name, pos in sorted(pos_map.items(), key=lambda x: x[1])
+        )
         + "[/dim]"
     )
     console.print(f"Full-Duplex WebSocket Server listening at [cyan]{agent_server.ws_url}[/cyan]")
@@ -165,7 +185,7 @@ async def run_duplex_bare_test(
             scheduled_directives=scheduled,
             scheduled_audio=scheduled_audio,
             enable_mic=enable_mic,
-            timeout_sec=240.0,
+            timeout_sec=max(240.0, max_steps * 6.0),
         )
     finally:
         saved_mp4 = await node.close_browser(output_mp4=video_path)
@@ -204,19 +224,24 @@ async def run_duplex_bare_test(
         )
     else:
         order = orders[-1]
-        bought = sorted(i["name"] for i in order["items"])
-        expected = sorted(target_names)
-        exact_match = bought == expected and int(order["total"]) == expected_total
+        bought_map: dict[str, int] = {}
+        for i in order["items"]:
+            qty = int(i.get("qty", 1))
+            if qty > 0:
+                bought_map[i["name"]] = bought_map.get(i["name"], 0) + qty
+        bought_fmt = [f"{name} ×{qty}" for name, qty in sorted(bought_map.items())]
+        expected_fmt = [f"{name} ×{qty}" for name, qty in sorted(expected_qty_map.items())]
+        exact_match = bought_map == expected_qty_map and int(order["total"]) == expected_total
         if exact_match:
             console.print(
                 f"[bold green]OUTCOME={result.outcome} | EXACT ORDER MATCH[/bold green]: "
-                f"{order['order_id']} items={bought} total=¥{order['total']}"
+                f"{order['order_id']} items={bought_fmt} total=¥{order['total']}"
             )
         else:
             console.print(
                 f"[bold red]OUTCOME={result.outcome} | ORDER MISMATCH[/bold red]:\n"
-                f"  Bought  : {bought} (¥{order['total']})\n"
-                f"  Expected: {expected} (¥{expected_total})"
+                f"  Bought  : {bought_fmt} (¥{order['total']})\n"
+                f"  Expected: {expected_fmt} (¥{expected_total})"
             )
 
     summary = Table(title="Full-Duplex Telemetry")
@@ -267,8 +292,12 @@ def main() -> None:
     parser.add_argument("--driver", choices=["a", "b"], default=None, help="Which model drives the browser when --model-b is set (default: b if --model-b set, else a)")
     parser.add_argument("--catalog-seed", default=None, help="Random seed for mall product order (default: random)")
     parser.add_argument("--target-seed", default=None, help="Random seed for choosing target products (default: random)")
-    parser.add_argument("--num-targets", type=int, default=3, help="How many random products to buy")
-    parser.add_argument("--max-steps", type=int, default=25, help="Max autonomous steps")
+    parser.add_argument("--num-targets", type=int, default=None, help="Fixed number of distinct products (default: random in --min-targets..--max-targets)")
+    parser.add_argument("--min-targets", type=int, default=2, help="Min distinct target products when --num-targets is omitted")
+    parser.add_argument("--max-targets", type=int, default=4, help="Max distinct target products when --num-targets is omitted")
+    parser.add_argument("--min-qty", type=int, default=1, help="Min quantity per target product")
+    parser.add_argument("--max-qty", type=int, default=5, help="Max quantity per target product")
+    parser.add_argument("--max-steps", type=int, default=80, help="Max autonomous steps")
     parser.add_argument("--max-width", type=int, default=800, help="Max image width for Qwen VLM")
     parser.add_argument("--overview-slices", type=int, default=1, help="MiniCPM-o default slices per observation frame (1=64 tokens)")
     parser.add_argument("--hd-slices", type=int, default=1, help="MiniCPM-o HD slices for precision grounding / NO_CHG retry (1=single high-res 64-tok frame)")
@@ -316,6 +345,10 @@ def main() -> None:
             catalog_seed=cat_seed,
             target_seed=args.target_seed,
             num_targets=args.num_targets,
+            min_targets=args.min_targets,
+            max_targets=args.max_targets,
+            min_qty=args.min_qty,
+            max_qty=args.max_qty,
             max_steps=args.max_steps,
             max_width=args.max_width,
             overview_slices=args.overview_slices,

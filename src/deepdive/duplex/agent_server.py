@@ -10,10 +10,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
+import mlx.core as mx
 import websockets
 from mlx_vlm import generate
 from mlx_vlm.prompt_utils import apply_chat_template
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from ..vlm import DEFAULT_MODEL_ID, LocalVLMEngine, _extract_json, _resize_for_vlm
 from .protocol import (
@@ -47,21 +48,72 @@ COMPACT_JSON_SYSTEM_PROMPT = (
     "You are an autonomous Web browser agent on a live video stream.\n"
     "Coordinates are normalized integers [0..1000] ((0,0)=top-left, (1000,1000)=bottom-right).\n"
     "Output ONLY one compact raw JSON object (no markdown, no explanation):\n"
-    '{"m":"<short state <=12 words>","actions":[{"op":"<op>", ...}]}\n\n'
+    '{"m":"<concise cumulative progress & verified state>","actions":[{"op":"<op>", ...}]}\n\n'
     "General ops:\n"
     '- click|double_click|right_click|hover: {"op":"click","bbox":[x1,y1,x2,y2]}\n'
     '- drag: {"op":"drag","from":[x,y],"to":[x,y]}\n'
     '- type: {"op":"type","bbox":[x1,y1,x2,y2],"text":"...","enter":false}\n'
     '- key: {"op":"key","key":"Enter|Escape|Tab|Meta+a|..."}\n'
-    '- scroll: {"op":"scroll","dy":500,"dx":0}\n'
-    '- goto: {"op":"goto","url":"https://..."} | back: {"op":"back"} | wait: {"op":"wait","ms":350}\n'
+    '- scroll: {"op":"scroll","dy":500,"dx":0}  (positive dy=down, negative dy=up)\n'
+    '- goto: {"op":"goto","url":"<target_url>"} | back: {"op":"back"} | wait: {"op":"wait","ms":350}\n'
     '- done: {"op":"done","summary":"<visual proof>"} | fail: {"op":"fail","reason":"<why>"}\n\n'
     "Rules:\n"
-    "1. You may put multiple ops in 'actions' ONLY if all targets are ALREADY visible on the CURRENT frame.\n"
-    "2. Keep bbox tight around the exact clickable control (button/link/input).\n"
-    "3. Check previous deltas: if diff≈0 adjust coords; if CONFIRMED_BOTTOM stop scrolling down.\n"
-    "4. Keep 'm' ultra-short (<=12 words) and NEVER add extra prose fields."
+    "1. Prefer 1 action per step whenever a click may change UI/controls/layout. "
+    "Batch multiple ops ONLY on independent visible targets whose controls/positions will not change, "
+    "and NEVER append scroll after a click before verifying the updated frame.\n"
+    "2. Keep bbox tight around the exact clickable control (exact button/icon/input).\n"
+    "3. Trust ONLY what is visible on the current frame (verify state/counts visually, never assume an unverified click succeeded). "
+    "Check previous deltas: if diff≈0 adjust coords; if CONFIRMED_BOTTOM stop scrolling down (use negative dy to scroll up).\n"
+    "4. Keep 'm' concise (<=25 words) summarizing current verified progress, and NEVER add extra prose fields."
 )
+
+COMPACT_HISTORY_SYSTEM_PROMPT = (
+    "You compress a Web browser agent's execution trace into a terse factual state summary.\n"
+    "Rules:\n"
+    "- Plain text only, <= 70 words, no markdown.\n"
+    "- Preserve every visually verified fact, completed portion of the Goal, remaining pending requirements, "
+    "and failed attempts to avoid repeating.\n"
+    "- Discard verbose narration and superseded steps.\n"
+    "- Never omit any requirement from the original Goal."
+)
+
+VERIFY_DONE_SYSTEM_PROMPT = (
+    "You are an independent visual verifier for a Web browser agent.\n"
+    "Inspect ONLY the current screenshot and compare it strictly against EVERY requirement in the Goal.\n"
+    "Do not guess or assume unshown state; require clear visual proof on screen.\n"
+    'Output ONLY one raw JSON object: {"ok": true, "gap": ""} or {"ok": false, "gap": "<concise factual gap>"}'
+)
+
+
+def _draw_click_crosshair(img: Image.Image, norm_xy: list[float]) -> Image.Image:
+    """Draw a crisp high-contrast red crosshair at normalized [0..1000] click coords on a frame copy."""
+    out = img.copy()
+    w, h = out.size
+    px = max(0, min(w - 1, int(round((float(norm_xy[0]) / 1000.0) * w))))
+    py = max(0, min(h - 1, int(round((float(norm_xy[1]) / 1000.0) * h))))
+    draw = ImageDraw.Draw(out)
+    # White outer halo for legibility on dark and light surfaces
+    draw.ellipse((px - 15, py - 15, px + 15, py + 15), outline=(255, 255, 255), width=5)
+    draw.line((px - 24, py, px + 24, py), fill=(255, 255, 255), width=5)
+    draw.line((px, py - 24, px, py + 24), fill=(255, 255, 255), width=5)
+    # Crisp red crosshair
+    draw.ellipse((px - 15, py - 15, px + 15, py + 15), outline=(239, 68, 68), width=3)
+    draw.line((px - 24, py, px + 24, py), fill=(239, 68, 68), width=3)
+    draw.line((px, py - 24, px, py + 24), fill=(239, 68, 68), width=3)
+    return out
+
+
+def _ack_is_click_no_chg(ack: ActionAckMessage) -> bool:
+    """True if a click/batch action produced neither global nor local ROI visual change."""
+    if ack.action in ("wait", "done", "fail", "scroll"):
+        return False
+    if "batch_aborted" in (ack.error or ""):
+        return True
+    if ack.visual_diff >= 0.25:
+        return False
+    if ack.local_changed_px is not None and ack.local_changed_px >= 12:
+        return False
+    return True
 
 
 def short_model_name(repo_id: str) -> str:
@@ -138,7 +190,12 @@ class _SessionState:
     last_ack: Optional[ActionAckMessage] = None
     awaiting_cmd_id: Optional[int] = None
     history: list[str] = field(default_factory=list)
+    compacted_summary: str = ""
+    compacted_up_to: int = 0
     memory: str = ""
+    pending_alert: str = ""
+    retry_hd_crosshair: Optional[list[float]] = None
+    verify_rejections: int = 0
     step_count: int = 0
     wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     ack_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -156,6 +213,9 @@ class DuplexAgentServer:
         driver: Literal["a", "b"] = "a",
         max_width: int = 768,
         max_steps: int = 20,
+        recent_window: int = 6,
+        compact_stride: int = 5,
+        max_verify_rejections: int = 2,
         post_action_quiet_ms: float = 120.0,
         post_action_max_wait_ms: float = 2000.0,
         host: str = "127.0.0.1",
@@ -166,6 +226,9 @@ class DuplexAgentServer:
         self.driver: Literal["a", "b"] = driver if (vlm_b is not None) else "a"
         self.max_width = max_width
         self.max_steps = max_steps
+        self.recent_window = recent_window
+        self.compact_stride = compact_stride
+        self.max_verify_rejections = max_verify_rejections
         self.post_action_quiet_ms = post_action_quiet_ms
         self.post_action_max_wait_ms = post_action_max_wait_ms
         self.host = host
@@ -222,11 +285,12 @@ class DuplexAgentServer:
                 engine._processor,
                 prompt,
                 image=[resized],
-                max_tokens=180,
+                max_tokens=240,
                 temperature=0.0,
                 repetition_penalty=1.06,
                 verbose=False,
             )
+            mx.clear_cache()
             vlm_ms = (time.perf_counter() - t0) * 1000.0
             mem, action, params, thought = _parse_json_command(res.text)
             return ModelPrediction(
@@ -253,6 +317,86 @@ class DuplexAgentServer:
                 error=str(exc),
             )
 
+    def _driver_engine(self) -> LocalVLMEngine:
+        return self.vlm_b if (self.driver == "b" and self.vlm_b is not None) else self.vlm_a
+
+    def _compact_history(
+        self,
+        *,
+        goal: str,
+        prev_summary: str,
+        steps_chunk: list[str],
+    ) -> str:
+        """Text-only rolling auto-compaction of older execution steps into a compact factual summary."""
+        engine = self._driver_engine()
+        user_msg = (
+            f"Goal: {goal}\n"
+            f"Previous summary: {prev_summary or 'none'}\n"
+            f"Steps to fold in:\n" + "\n".join(steps_chunk)
+        )
+        messages = [
+            {"role": "system", "content": COMPACT_HISTORY_SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
+        ]
+        try:
+            prompt = apply_chat_template(
+                engine._processor,
+                engine._config,
+                messages,
+                num_images=0,
+            )
+            res = generate(
+                engine._model,
+                engine._processor,
+                prompt,
+                image=None,
+                max_tokens=150,
+                temperature=0.0,
+                repetition_penalty=1.05,
+                verbose=False,
+            )
+            mx.clear_cache()
+            summary = " ".join(res.text.strip().split())
+            return summary[:320] if summary else prev_summary
+        except Exception:
+            # Safe fallback: keep compact concatenation without crashing the loop
+            fallback = (prev_summary + " | " if prev_summary else "") + "; ".join(steps_chunk[-3:])
+            return fallback[-320:]
+
+    def _verify_done(self, frame_msg: FrameMessage, *, goal: str, directives: list[str]) -> tuple[bool, str]:
+        """Unbiased full-resolution visual verification gate before accepting 'done'."""
+        engine = self._driver_engine()
+        img = Image.open(io.BytesIO(base64.b64decode(frame_msg.jpeg_b64))).convert("RGB")
+        full_goal = goal + (f" | Updated directives: {'; '.join(directives)}" if directives else "")
+        messages = [
+            {"role": "system", "content": VERIFY_DONE_SYSTEM_PROMPT},
+            {"role": "user", "content": f"Goal: {full_goal}\nURL: {frame_msg.url}"},
+        ]
+        try:
+            prompt = apply_chat_template(
+                engine._processor,
+                engine._config,
+                messages,
+                num_images=1,
+            )
+            res = generate(
+                engine._model,
+                engine._processor,
+                prompt,
+                image=[img],
+                max_tokens=120,
+                temperature=0.0,
+                repetition_penalty=1.05,
+                verbose=False,
+            )
+            mx.clear_cache()
+            data = _extract_json(res.text)
+            ok = bool(data.get("ok", True))
+            gap = str(data.get("gap", "")).strip()
+            return ok, gap
+        except Exception:
+            return True, ""
+
     def _infer_step(
         self,
         frame_msg: FrameMessage,
@@ -260,12 +404,21 @@ class DuplexAgentServer:
         goal: str,
         directives: list[str],
         memory: str,
+        compacted_summary: str,
+        compacted_up_to: int,
         history: list[str],
+        pending_alert: str = "",
+        retry_hd_crosshair: Optional[list[float]] = None,
     ) -> tuple[ModelPrediction, Optional[ModelPrediction]]:
         img = Image.open(io.BytesIO(base64.b64decode(frame_msg.jpeg_b64))).convert("RGB")
-        resized = _resize_for_vlm(img, self.max_width)
+        if retry_hd_crosshair is not None:
+            # Native full resolution + red crosshair showing exact previous missed hit point
+            model_img = _draw_click_crosshair(img, retry_hd_crosshair)
+        else:
+            model_img = _resize_for_vlm(img, self.max_width)
 
-        hist_text = "; ".join(history[-6:]) if history else "none"
+        recent_slice = history[compacted_up_to:][-self.recent_window :]
+        hist_text = "; ".join(recent_slice) if recent_slice else "none"
         extra_dir = (" | NEW DIRECTIVE: " + " ; ".join(directives)) if directives else ""
         at_bottom = (
             frame_msg.max_scroll_y > 0
@@ -273,21 +426,26 @@ class DuplexAgentServer:
             and (frame_msg.max_scroll_y - frame_msg.scroll_y) <= 8
             and any("NO SCROLL" in h for h in history[-1:])
         )
-        user_text = (
-            f"Goal: {goal}{extra_dir}\n"
+        lines = [
+            f"Goal: {goal}{extra_dir}",
             f"URL: {frame_msg.url} | Scroll: {frame_msg.scroll_y:.0f}/{frame_msg.max_scroll_y:.0f}"
-            f"{' CONFIRMED_BOTTOM' if at_bottom else ''} | net={frame_msg.inflight_network}\n"
-            f"Prev m: {memory or 'none'}\n"
-            f"Recent: {hist_text}"
-        )
+            f"{' CONFIRMED_BOTTOM' if at_bottom else ''} | net={frame_msg.inflight_network}",
+        ]
+        if compacted_summary:
+            lines.append(f"Compacted (steps 1..{compacted_up_to}): {compacted_summary}")
+        lines.append(f"Prev m: {memory or 'none'}")
+        lines.append(f"Recent: {hist_text}")
+        if pending_alert:
+            lines.append(f"ALERT: {pending_alert}")
+        user_text = "\n".join(lines)
 
         role_a: Literal["driver", "shadow"] = "driver" if self.driver == "a" else "shadow"
-        pred_a = self._run_one_model(self.vlm_a, "A", role_a, resized, user_text)
+        pred_a = self._run_one_model(self.vlm_a, "A", role_a, model_img, user_text)
 
         pred_b: Optional[ModelPrediction] = None
         if self.vlm_b is not None:
             role_b: Literal["driver", "shadow"] = "driver" if self.driver == "b" else "shadow"
-            pred_b = self._run_one_model(self.vlm_b, "B", role_b, resized, user_text)
+            pred_b = self._run_one_model(self.vlm_b, "B", role_b, model_img, user_text)
 
         return pred_a, pred_b
 
@@ -374,9 +532,26 @@ class DuplexAgentServer:
                     )
                     return
 
+                # Automatic long-horizon context compaction when steps roll out of recent window
+                uncompacted = len(state.history) - state.compacted_up_to
+                if uncompacted >= self.recent_window + self.compact_stride:
+                    fold_end = len(state.history) - self.recent_window
+                    chunk = state.history[state.compacted_up_to : fold_end]
+                    state.compacted_summary = await asyncio.to_thread(
+                        self._compact_history,
+                        goal=state.goal,
+                        prev_summary=state.compacted_summary,
+                        steps_chunk=chunk,
+                    )
+                    state.compacted_up_to = fold_end
+
                 state.step_count += 1
                 frame_snap = state.latest_frame
                 dir_ver_before = state.directive_version
+                active_alert = state.pending_alert
+                active_crosshair = state.retry_hd_crosshair
+                state.pending_alert = ""
+                state.retry_hd_crosshair = None
 
                 await send_msg(
                     AgentStateMessage(
@@ -396,7 +571,11 @@ class DuplexAgentServer:
                     goal=state.goal,
                     directives=list(state.directives),
                     memory=state.memory,
+                    compacted_summary=state.compacted_summary,
+                    compacted_up_to=state.compacted_up_to,
                     history=list(state.history),
+                    pending_alert=active_alert,
+                    retry_hd_crosshair=active_crosshair,
                 )
 
                 if state.directive_version != dir_ver_before:
@@ -404,8 +583,26 @@ class DuplexAgentServer:
                     continue
 
                 chosen = pred_b if (self.driver == "b" and pred_b is not None) else pred_a
+
+                # Unbiased full-resolution visual verification gate before accepting 'done'
+                if chosen.action == "done" and state.verify_rejections < self.max_verify_rejections:
+                    v_ok, v_gap = await asyncio.to_thread(
+                        self._verify_done,
+                        frame_snap,
+                        goal=state.goal,
+                        directives=list(state.directives),
+                    )
+                    if not v_ok and v_gap:
+                        state.verify_rejections += 1
+                        state.history.append(f"#{state.step_count} done->VERIFY_REJECT({v_gap})")
+                        state.pending_alert = (
+                            f"VERIFY_REJECT: Current screenshot does not visually satisfy Goal ({v_gap}). "
+                            "Resolve the gap before calling done."
+                        )
+                        continue
+
                 if chosen.memory:
-                    state.memory = chosen.memory
+                    state.memory = chosen.memory[:180]
 
                 cmd_seq += 1
                 cmd = CommandMessage(
@@ -432,17 +629,43 @@ class DuplexAgentServer:
 
                 if state.last_ack:
                     a = state.last_ack
+                    err_tag = f" err={a.error}" if a.error else ""
                     if chosen.action == "scroll":
                         moved = abs(a.scroll_y_after - a.scroll_y_before)
                         at_end = " NO SCROLL" if moved < 2.0 else ""
-                        effect = f"y:{a.scroll_y_before:.0f}->{a.scroll_y_after:.0f}/{a.max_scroll_y_after:.0f}{at_end}"
+                        effect = f"y:{a.scroll_y_before:.0f}->{a.scroll_y_after:.0f}/{a.max_scroll_y_after:.0f}{at_end}{err_tag}"
                     else:
-                        no_chg = " NO_CHG" if (chosen.action not in ("wait", "done", "fail") and a.visual_diff < 0.25) else ""
-                        effect = f"diff={a.visual_diff:.1f}{no_chg}"
+                        is_no_chg = _ack_is_click_no_chg(a)
+                        no_chg = " NO_CHG" if is_no_chg else ""
+                        roi_tag = (
+                            f" roi_px={a.local_changed_px}"
+                            if a.local_changed_px is not None
+                            else ""
+                        )
+                        scroll_tag = (
+                            f" y:{a.scroll_y_before:.0f}->{a.scroll_y_after:.0f}"
+                            if abs(a.scroll_y_after - a.scroll_y_before) >= 2.0
+                            else ""
+                        )
+                        effect = f"diff={a.visual_diff:.1f}{roi_tag}{no_chg}{scroll_tag}{err_tag}"
+                        if is_no_chg and a.last_click_norm is not None:
+                            state.retry_hd_crosshair = list(a.last_click_norm)
+                            nx, ny = a.last_click_norm[0], a.last_click_norm[1]
+                            if "batch_aborted" in (a.error or ""):
+                                state.pending_alert = (
+                                    f"BATCH_ABORTED: Repeated clicks at [{nx:.0f},{ny:.0f}] had no visual effect "
+                                    "(marked by red crosshair on this full-res frame). Inspect what the crosshair hit and re-aim."
+                                )
+                            else:
+                                state.pending_alert = (
+                                    f"LAST_CLICK_NO_CHG: Click at [{nx:.0f},{ny:.0f}] produced no visual change "
+                                    "(marked by red crosshair on this full-res frame). Re-aim accurately."
+                                )
                 else:
                     effect = "no_ack"
+                note_snip = f" | m:{chosen.memory[:60]}" if chosen.memory else ""
                 state.history.append(
-                    f"#{state.step_count} {chosen.action}({json.dumps(chosen.params, ensure_ascii=False)})->{effect}"
+                    f"#{state.step_count} {chosen.action}({json.dumps(chosen.params, ensure_ascii=False)})->{effect}{note_snip}"
                 )
 
                 if chosen.action in ("done", "fail"):

@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import numpy as np
 import websockets
+from PIL import Image
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
 from ..recorder import COLOR_MODEL_A, COLOR_MODEL_B, DualPanelInfo, VideoRecorder
@@ -113,6 +114,32 @@ def _resolve_norm_center(params: dict[str, Any], vw: int, vh: int) -> Optional[t
     return None
 
 
+def _local_roi_diff(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    px: float,
+    py: float,
+    *,
+    half_w: int = 80,
+    half_h: int = 60,
+    pixel_threshold: float = 18.0,
+) -> tuple[float, int]:
+    """Full-res grayscale pixel delta in a local ROI around (px, py)."""
+    w, h = img_a.size
+    if img_b.size != (w, h):
+        img_b = img_b.resize((w, h), Image.Resampling.BILINEAR)
+    x1 = max(0, int(round(px)) - half_w)
+    y1 = max(0, int(round(py)) - half_h)
+    x2 = min(w, int(round(px)) + half_w)
+    y2 = min(h, int(round(py)) + half_h)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0, 0
+    a = np.asarray(img_a.crop((x1, y1, x2, y2)).convert("L"), dtype=np.float32)
+    b = np.asarray(img_b.crop((x1, y1, x2, y2)).convert("L"), dtype=np.float32)
+    delta = np.abs(a - b)
+    return float(np.mean(delta)), int(np.sum(delta > pixel_threshold))
+
+
 class DuplexBrowserNode:
     """Pure I/O browser worker: streams CDP frames up, executes atomic commands down."""
 
@@ -154,6 +181,7 @@ class DuplexBrowserNode:
         self._steps: list[DuplexStepTrace] = []
         self._stale_frame_events = 0
         self._last_dual_panel: Optional[DualPanelInfo] = None
+        self._initial_url: str = ""
 
     @property
     def page(self) -> Page:
@@ -195,6 +223,7 @@ class DuplexBrowserNode:
             self._recorder.start()
             self._screencast.add_frame_listener(self._recorder.on_frame)
 
+        self._initial_url = initial_url
         self._screencast.add_frame_listener(self._enqueue_frame)
         self._set_hud("GOTO", f"打开初始页面：{initial_url}", "建立 CDP Screencast 与 WebSocket 双工流...")
         await self._page.goto(initial_url, wait_until="domcontentloaded")
@@ -466,6 +495,9 @@ class DuplexBrowserNode:
         status = "ok"
         err = ""
         params = cmd.params or {}
+        last_click_px: Optional[tuple[float, float]] = None
+        last_click_norm: Optional[list[float]] = None
+        batch_aborted_no_chg = False
 
         try:
             if cmd.action == "done":
@@ -490,6 +522,11 @@ class DuplexBrowserNode:
                 self._done_event.set()
             elif cmd.action == "click":
                 px, py, box = self._resolve_point_and_box(params)
+                last_click_px = (px, py)
+                last_click_norm = [
+                    round((px / self.viewport_width) * 1000.0, 1),
+                    round((py / self.viewport_height) * 1000.0, 1),
+                ]
                 boxes = dual_boxes if dual_panel else ([(*box, f"cmd#{cmd.cmd_id}", COLOR_MODEL_A)] if box else None)
                 clicks = dual_clicks if dual_panel else [(px, py, f"#{cmd.cmd_id} click", (239, 68, 68))]
                 self._set_hud(
@@ -504,6 +541,11 @@ class DuplexBrowserNode:
                 await self._raw_cdp_click(px, py)
             elif cmd.action == "type":
                 px, py, box = self._resolve_point_and_box(params)
+                last_click_px = (px, py)
+                last_click_norm = [
+                    round((px / self.viewport_width) * 1000.0, 1),
+                    round((py / self.viewport_height) * 1000.0, 1),
+                ]
                 text = str(params.get("text", ""))
                 press_enter = bool(params.get("press_enter", False))
                 boxes = dual_boxes if dual_panel else ([(*box, f"cmd#{cmd.cmd_id}", COLOR_MODEL_A)] if box else None)
@@ -581,11 +623,40 @@ class DuplexBrowserNode:
                     ephemeral_ttl_sec=0.85,
                     dual=dual_panel,
                 )
-                for sub in sub_actions:
+                consecutive_no_chg = 0
+                sub_pre = pre_frame
+                for idx, sub in enumerate(sub_actions, start=1):
                     sa = str(sub.get("action", "")).lower()
                     sp = sub.get("params") or {}
+                    sub_click_px: Optional[tuple[float, float]] = None
+                    if sa in ("click", "double_click", "right_click", "type"):
+                        px, py, _ = self._resolve_point_and_box(sp)
+                        sub_click_px = (px, py)
+                        last_click_px = sub_click_px
+                        last_click_norm = [
+                            round((px / self.viewport_width) * 1000.0, 1),
+                            round((py / self.viewport_height) * 1000.0, 1),
+                        ]
                     await self._run_atomic_op(sa, sp)
-                    await asyncio.sleep(0.045)
+                    await asyncio.sleep(0.055)
+                    # Fail-fast guard: abort remaining batch ops if consecutive clicks produce zero visual effect
+                    if sa in ("click", "double_click") and idx < len(sub_actions) and sub_pre is not None and sub_click_px is not None:
+                        sub_post = await self._screencast.capture_frame()
+                        g_diff, _ = frame_diff(sub_pre.thumb, sub_post.thumb)
+                        _, roi_px = _local_roi_diff(sub_pre.image, sub_post.image, *sub_click_px)
+                        if g_diff < 0.25 and roi_px < 12:
+                            consecutive_no_chg += 1
+                            if consecutive_no_chg >= 2:
+                                err = f"batch_aborted at op #{idx}/{len(sub_actions)}: consecutive clicks caused no visual change"
+                                batch_aborted_no_chg = True
+                                break
+                        else:
+                            consecutive_no_chg = 0
+                        sub_pre = sub_post
+                    else:
+                        consecutive_no_chg = 0
+                        if idx < len(sub_actions):
+                            sub_pre = self._screencast.latest_frame
             elif cmd.action in ("double_click", "right_click", "hover", "drag", "goto", "back"):
                 self._set_hud(
                     "CDP CLICK",
@@ -635,6 +706,8 @@ class DuplexBrowserNode:
         )
 
         visual_diff = 0.0
+        local_diff: Optional[float] = None
+        local_changed_px: Optional[int] = None
         scroll_y_after = scroll_y_before
         max_scroll_y_after = 0.0
         if status == "ok" and cmd.action not in ("done", "fail"):
@@ -644,6 +717,14 @@ class DuplexBrowserNode:
             post_frame = await self._screencast.capture_frame()
             if pre_frame is not None:
                 visual_diff, _ = frame_diff(pre_frame.thumb, post_frame.thumb)
+                if last_click_px is not None:
+                    if batch_aborted_no_chg:
+                        local_diff = 0.0
+                        local_changed_px = 0
+                    else:
+                        l_mean, l_px = _local_roi_diff(pre_frame.image, post_frame.image, *last_click_px)
+                        local_diff = round(l_mean, 2)
+                        local_changed_px = l_px
             scroll_y_after, max_scroll_y_after = await self._query_viewport_meta()
             await self._push_frame_msg(post_frame)
 
@@ -658,6 +739,9 @@ class DuplexBrowserNode:
             scroll_y_after=round(scroll_y_after, 1),
             max_scroll_y_after=round(max_scroll_y_after, 1),
             visual_diff=round(visual_diff, 2),
+            local_diff=local_diff,
+            local_changed_px=local_changed_px,
+            last_click_norm=last_click_norm,
             error=err,
         )
         await self._ws_send(ack.model_dump_json())
@@ -667,7 +751,7 @@ class DuplexBrowserNode:
     ) -> tuple[float, float, Optional[tuple[int, int, int, int]]]:
         """Pure normalized [0..1000] -> viewport pixel mapping. ZERO DOM snapping."""
         bbox = params.get("bbox") or params.get("bbox_2d")
-        if isinstance(bbox, list) and len(bbox) == 4:
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
             x1, y1, x2, y2 = (max(0.0, min(1000.0, float(v))) for v in bbox)
             px1 = int(round((x1 / 1000.0) * self.viewport_width))
             py1 = int(round((y1 / 1000.0) * self.viewport_height))
@@ -675,9 +759,21 @@ class DuplexBrowserNode:
             py2 = int(round((y2 / 1000.0) * self.viewport_height))
             return (px1 + px2) / 2.0, (py1 + py2) / 2.0, (px1, py1, px2, py2)
 
-        nx = max(0.0, min(1000.0, float(params.get("x", 500))))
-        ny = max(0.0, min(1000.0, float(params.get("y", 500))))
-        return (nx / 1000.0) * self.viewport_width, (ny / 1000.0) * self.viewport_height, None
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 2:
+            nx, ny = (max(0.0, min(1000.0, float(v))) for v in bbox)
+            return (nx / 1000.0) * self.viewport_width, (ny / 1000.0) * self.viewport_height, None
+
+        pt = params.get("point") or params.get("coord") or params.get("coordinate")
+        if isinstance(pt, (list, tuple)) and len(pt) == 2:
+            nx, ny = (max(0.0, min(1000.0, float(v))) for v in pt)
+            return (nx / 1000.0) * self.viewport_width, (ny / 1000.0) * self.viewport_height, None
+
+        if "x" in params and "y" in params:
+            nx = max(0.0, min(1000.0, float(params["x"])))
+            ny = max(0.0, min(1000.0, float(params["y"])))
+            return (nx / 1000.0) * self.viewport_width, (ny / 1000.0) * self.viewport_height, None
+
+        raise ValueError(f"Missing valid click coordinates in params: {params!r}")
 
     async def _run_atomic_op(self, op: str, params: dict[str, Any]) -> None:
         assert self._screencast is not None
@@ -732,12 +828,35 @@ class DuplexBrowserNode:
             if url:
                 await self.page.goto(url, wait_until="domcontentloaded")
         elif op == "back":
+            can_go_back = await self._can_safely_go_back()
+            if not can_go_back:
+                raise RuntimeError("already at initial page; cannot go back")
             await self.page.go_back(wait_until="domcontentloaded")
         elif op == "wait":
             ms = max(100, min(2000, int(params.get("ms", 350))))
             await asyncio.sleep(ms / 1000.0)
         else:
             raise ValueError(f"Unknown atomic op: {op}")
+
+    async def _can_safely_go_back(self) -> bool:
+        """Prevent browser 'back' from escaping into Playwright's initial about:blank tab entry."""
+        try:
+            prev_url = await self.page.evaluate(
+                """() => {
+                    if (window.navigation && typeof window.navigation.entries === 'function' && window.navigation.currentEntry) {
+                        const idx = window.navigation.currentEntry.index;
+                        if (idx <= 0) return null;
+                        const prev = window.navigation.entries()[idx - 1];
+                        return prev ? (prev.url || '') : null;
+                    }
+                    return window.history.length > 2 ? '__history__' : null;
+                }"""
+            )
+            if not prev_url or prev_url == "about:blank":
+                return False
+            return True
+        except Exception:
+            return self.page.url != self._initial_url
 
     async def _raw_cdp_click(self, px: float, py: float, *, button: str = "left", click_count: int = 1) -> None:
         assert self._screencast is not None

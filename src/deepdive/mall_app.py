@@ -99,12 +99,33 @@ MALL_HTML = r"""<!doctype html>
     margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 10px;
   }
   .prod-price { font-size: 20px; font-weight: 900; color: #e11d48; }
-  .add-btn {
+  .buy-btn {
     background: #0f172a; color: #fff; border: none; border-radius: 8px;
-    padding: 9px 14px; font-size: 13px; font-weight: 700; cursor: pointer;
+    min-width: 102px; height: 36px; padding: 0 16px;
+    font-size: 14px; font-weight: 800; cursor: pointer; user-select: none;
   }
-  .add-btn:hover { background: #1e293b; }
-  .add-btn.added { background: #059669; }
+  .buy-btn:hover { background: #1e293b; }
+  .stepper {
+    display: inline-flex; align-items: center; height: 36px;
+    border: 1.5px solid #059669; border-radius: 8px; overflow: hidden;
+    background: #fff; user-select: none;
+  }
+  .step-btn {
+    width: 34px; height: 100%; border: none;
+    font-size: 18px; font-weight: 900; line-height: 1; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; user-select: none;
+  }
+  .step-minus { background: #f1f5f9; color: #0f172a; }
+  .step-minus:hover { background: #e2e8f0; }
+  .step-minus.is-delete { background: #fef2f2; color: #dc2626; }
+  .step-minus.is-delete:hover { background: #fee2e2; }
+  .step-qty {
+    min-width: 34px; height: 100%; padding: 0 4px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 15px; font-weight: 900; color: #059669; background: #ecfdf5;
+  }
+  .step-plus { background: #059669; color: #fff; }
+  .step-plus:hover { background: #047857; }
   .loader-bar {
     margin: 22px 0; padding: 18px; border-radius: 12px; background: #fff;
     border: 1px dashed #94a3b8; text-align: center; color: #475569; font-size: 14px;
@@ -148,8 +169,14 @@ MALL_HTML = r"""<!doctype html>
     cursor: pointer; font-weight: 700; color: #334155;
   }
   .cart-row {
-    display: flex; justify-content: space-between; align-items: center;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
     padding: 12px 0; border-bottom: 1px solid #f1f5f9;
+  }
+  .cart-row-right {
+    display: flex; align-items: center; gap: 14px; flex-shrink: 0;
+  }
+  .cart-row-subtotal {
+    font-weight: 800; color: #e11d48; font-size: 16px; min-width: 74px; text-align: right;
   }
   .cart-summary {
     display: flex; justify-content: space-between; align-items: center;
@@ -160,6 +187,7 @@ MALL_HTML = r"""<!doctype html>
     background: #2563eb; color: #fff; border: none; border-radius: 10px;
     padding: 12px 24px; font-size: 15px; font-weight: 800; cursor: pointer;
   }
+  .primary-cta:disabled { opacity: 0.45; cursor: not-allowed; }
   .pay-cta {
     width: 100%; background: #059669; color: #fff; border: none; border-radius: 10px;
     padding: 14px 24px; font-size: 16px; font-weight: 800; cursor: pointer; margin-top: 16px;
@@ -218,7 +246,7 @@ MALL_HTML = r"""<!doctype html>
       <div id="cart-items-list"></div>
       <div class="cart-summary">
         <div>
-          <div style="font-size:13px; color:#64748b;">应付总额</div>
+          <div id="cart-total-label" style="font-size:13px; color:#64748b;">共 0 件 · 应付总额</div>
           <div class="total-price" id="cart-total">¥0</div>
         </div>
         <button id="checkout-btn" data-testid="checkout-btn" class="primary-cta">去结算</button>
@@ -269,11 +297,38 @@ MALL_HTML = r"""<!doctype html>
   const seed = params.get('seed') || String(Math.floor(Math.random() * 100000));
   document.getElementById('seed-pill').textContent = `Seed #${seed}`;
 
+  const CART_STORAGE_KEY = `deepdive_mall_cart_${seed}`;
   let page = 1;
   let hasMore = true;
   let loading = false;
   let totalLoaded = 0;
-  const cart = new Map(); // id -> product
+  const cart = new Map(); // id -> { ...product, qty }
+  const cardActionSlots = new Map(); // id -> HTMLElement
+
+  function saveCartToSession() {
+    try {
+      const serialized = Array.from(cart.values()).map(i => ({
+        id: i.id, name: i.name, spec: i.spec, price: i.price,
+        tag: i.tag, color: i.color, icon: i.icon, qty: i.qty,
+      }));
+      window.sessionStorage.setItem(CART_STORAGE_KEY, JSON.stringify(serialized));
+    } catch (_) {}
+  }
+
+  function loadCartFromSession() {
+    try {
+      const raw = window.sessionStorage.getItem(CART_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        const q = Math.max(0, Number(item.qty || 0));
+        if (item && item.id && q > 0) {
+          cart.set(item.id, { ...item, qty: q });
+        }
+      }
+    } catch (_) {}
+  }
 
   let toastTimer = null;
   function showToast(msg, ms = 750) {
@@ -284,8 +339,90 @@ MALL_HTML = r"""<!doctype html>
     toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
   }
 
+  function getQty(skuId) {
+    const entry = cart.get(skuId);
+    return entry ? entry.qty : 0;
+  }
+
+  function totalCartCount() {
+    let n = 0;
+    for (const item of cart.values()) n += item.qty;
+    return n;
+  }
+
+  function buildStepper(product, qty) {
+    const wrap = document.createElement('div');
+    wrap.className = 'stepper';
+    wrap.dataset.sku = product.id;
+
+    const minusBtn = document.createElement('button');
+    minusBtn.type = 'button';
+    minusBtn.className = qty <= 1 ? 'step-btn step-minus is-delete' : 'step-btn step-minus';
+    minusBtn.textContent = '-';
+    minusBtn.title = qty <= 1 ? '删除商品' : '减少数量';
+    minusBtn.setAttribute('aria-label', qty <= 1 ? `删除 ${product.name}` : `减少 ${product.name}`);
+    minusBtn.addEventListener('click', () => setQty(product, getQty(product.id) - 1));
+
+    const qtySpan = document.createElement('span');
+    qtySpan.className = 'step-qty';
+    qtySpan.textContent = String(qty);
+
+    const plusBtn = document.createElement('button');
+    plusBtn.type = 'button';
+    plusBtn.className = 'step-btn step-plus';
+    plusBtn.textContent = '+';
+    plusBtn.title = '增加数量';
+    plusBtn.setAttribute('aria-label', `增加 ${product.name}`);
+    plusBtn.addEventListener('click', () => setQty(product, getQty(product.id) + 1));
+
+    wrap.appendChild(minusBtn);
+    wrap.appendChild(qtySpan);
+    wrap.appendChild(plusBtn);
+    return wrap;
+  }
+
+  function renderCardAction(product) {
+    const slot = cardActionSlots.get(product.id);
+    if (!slot) return;
+    slot.innerHTML = '';
+    const qty = getQty(product.id);
+    if (qty <= 0) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'buy-btn';
+      btn.textContent = '购买';
+      btn.addEventListener('click', () => setQty(product, 1));
+      slot.appendChild(btn);
+    } else {
+      slot.appendChild(buildStepper(product, qty));
+    }
+  }
+
+  function setQty(product, nextQty) {
+    const prevQty = getQty(product.id);
+    const clamped = Math.max(0, nextQty);
+    if (clamped === 0) {
+      cart.delete(product.id);
+    } else {
+      cart.set(product.id, { ...product, qty: clamped });
+    }
+    saveCartToSession();
+    renderCardAction(product);
+    updateCartUI();
+    if (prevQty === 0 && clamped > 0) {
+      showToast(`已购买：${product.name} ×${clamped}`, 700);
+    } else if (clamped === 0 && prevQty > 0) {
+      showToast(`已删除：${product.name}`, 700);
+    } else if (clamped > prevQty) {
+      showToast(`${product.name} ×${clamped}`, 650);
+    } else if (clamped < prevQty) {
+      showToast(`${product.name} ×${clamped}`, 650);
+    }
+  }
+
   function updateCartUI() {
-    document.getElementById('cart-count').textContent = String(cart.size);
+    const count = totalCartCount();
+    document.getElementById('cart-count').textContent = String(count);
     const listEl = document.getElementById('cart-items-list');
     let total = 0;
     if (cart.size === 0) {
@@ -293,21 +430,36 @@ MALL_HTML = r"""<!doctype html>
     } else {
       listEl.innerHTML = '';
       for (const item of cart.values()) {
-        total += item.price;
+        const sub = item.price * item.qty;
+        total += sub;
         const row = document.createElement('div');
         row.className = 'cart-row';
-        row.innerHTML = `
-          <div>
-            <div style="font-weight:800; font-size:15px;">${item.icon} ${item.name}</div>
-            <div style="font-size:12px; color:#64748b;">${item.spec}</div>
-          </div>
-          <div style="font-weight:800; color:#e11d48; font-size:16px;">¥${item.price}</div>
+        row.dataset.sku = item.id;
+
+        const info = document.createElement('div');
+        info.innerHTML = `
+          <div style="font-weight:800; font-size:15px;">${item.icon} ${item.name}</div>
+          <div style="font-size:12px; color:#64748b;">${item.spec} · 单价 ¥${item.price}</div>
         `;
+
+        const right = document.createElement('div');
+        right.className = 'cart-row-right';
+        right.appendChild(buildStepper(item, item.qty));
+
+        const subEl = document.createElement('div');
+        subEl.className = 'cart-row-subtotal';
+        subEl.textContent = `¥${sub}`;
+        right.appendChild(subEl);
+
+        row.appendChild(info);
+        row.appendChild(right);
         listEl.appendChild(row);
       }
     }
+    document.getElementById('cart-total-label').textContent = `共 ${count} 件 · 应付总额`;
     document.getElementById('cart-total').textContent = `¥${total}`;
     document.getElementById('pay-btn-amount').textContent = `¥${total}`;
+    document.getElementById('checkout-btn').disabled = cart.size === 0;
   }
 
   function renderProducts(items) {
@@ -326,20 +478,13 @@ MALL_HTML = r"""<!doctype html>
           <div class="prod-spec">${p.spec}</div>
           <div class="prod-footer">
             <div class="prod-price">¥${p.price}</div>
-            <button class="add-btn">加入购物车</button>
+            <div class="prod-action"></div>
           </div>
         </div>
       `;
-      const btn = card.querySelector('.add-btn');
-      btn.addEventListener('click', () => {
-        if (!cart.has(p.id)) {
-          cart.set(p.id, p);
-          btn.textContent = '已加购 ✓';
-          btn.classList.add('added');
-          updateCartUI();
-          showToast(`已加入购物车：${p.name}`, 700);
-        }
-      });
+      const actionSlot = card.querySelector('.prod-action');
+      cardActionSlots.set(p.id, actionSlot);
+      renderCardAction(p);
       grid.appendChild(card);
     }
     totalLoaded += items.length;
@@ -385,7 +530,7 @@ MALL_HTML = r"""<!doctype html>
     document.getElementById('cart-modal').classList.add('hidden');
     const preview = document.getElementById('pay-order-preview');
     preview.innerHTML = Array.from(cart.values())
-      .map(i => `<div style="display:flex;justify-content:space-between;padding:4px 0;"><span>${i.name}</span><strong>¥${i.price}</strong></div>`)
+      .map(i => `<div style="display:flex;justify-content:space-between;padding:4px 0;"><span>${i.name} × ${i.qty}</span><strong>¥${i.price * i.qty}</strong></div>`)
       .join('');
     document.getElementById('pay-modal').classList.remove('hidden');
   });
@@ -394,12 +539,16 @@ MALL_HTML = r"""<!doctype html>
   });
 
   document.getElementById('confirm-pay-btn').addEventListener('click', async () => {
+    if (cart.size === 0) return;
     document.getElementById('pay-loading').classList.remove('hidden');
     const items = Array.from(cart.values());
     const res = await fetch('/api/pay', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ seed, items: items.map(i => ({ id: i.id, name: i.name, price: i.price })) }),
+      body: JSON.stringify({
+        seed,
+        items: items.map(i => ({ id: i.id, name: i.name, price: i.price, qty: i.qty })),
+      }),
     });
     const order = await res.json();
     document.getElementById('pay-loading').classList.add('hidden');
@@ -407,13 +556,21 @@ MALL_HTML = r"""<!doctype html>
 
     document.getElementById('success-order-id').textContent = `订单号：${order.order_id}`;
     document.getElementById('success-items-box').innerHTML = order.items
-      .map(i => `<div style="display:flex;justify-content:space-between;padding:5px 0;"><span>${i.name}</span><strong>¥${i.price}</strong></div>`)
+      .map(i => `<div style="display:flex;justify-content:space-between;padding:5px 0;"><span>${i.name} × ${i.qty}</span><strong>¥${i.subtotal}</strong></div>`)
       .join('');
     document.getElementById('success-total').textContent = `¥${order.total}`;
     document.getElementById('success-modal').classList.remove('hidden');
+    const paidItems = Array.from(cart.values());
+    cart.clear();
+    saveCartToSession();
+    for (const p of paidItems) renderCardAction(p);
+    updateCartUI();
     showToast(`支付成功！订单 ${order.order_id}`, 850);
   });
 
+  // Restore any in-tab session cart (survives page refresh like a real shopping app)
+  loadCartFromSession();
+  updateCartUI();
   // Initial batch (only first 6 items; remaining 14 require dynamic scroll loading!)
   loadNextPage();
 </script>
@@ -510,8 +667,23 @@ class MallFixtureServer:
                 if self.path == "/api/pay":
                     time.sleep(0.30)
                     body = json.loads(raw.decode("utf-8"))
-                    items = body.get("items", [])
-                    total = sum(int(i.get("price", 0)) for i in items)
+                    raw_items = body.get("items", [])
+                    items = []
+                    for i in raw_items:
+                        qty = max(0, int(i.get("qty", 1)))
+                        if qty <= 0:
+                            continue
+                        price = int(i.get("price", 0))
+                        items.append(
+                            {
+                                "id": i.get("id", ""),
+                                "name": i.get("name", ""),
+                                "price": price,
+                                "qty": qty,
+                                "subtotal": price * qty,
+                            }
+                        )
+                    total = sum(int(i["subtotal"]) for i in items)
                     order = {
                         "order_id": f"ORD-{outer._order_seq}",
                         "seed": body.get("seed", ""),

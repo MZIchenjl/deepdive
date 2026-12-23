@@ -43,6 +43,9 @@ class ActionAckMessage(BaseModel):
     scroll_y_after: float = 0.0
     max_scroll_y_after: float = 0.0
     visual_diff: float = 0.0
+    local_diff: Optional[float] = None
+    local_changed_px: Optional[int] = None
+    last_click_norm: Optional[list[float]] = None
     error: str = ""
 
 

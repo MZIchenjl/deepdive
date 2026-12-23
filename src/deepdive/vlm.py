@@ -12,7 +12,7 @@ from mlx_vlm import generate, load
 from mlx_vlm.prompt_utils import apply_chat_template
 from PIL import Image
 
-DEFAULT_MODEL_ID = "mlx-community/Qwen3-VL-8B-Instruct-4bit"
+DEFAULT_MODEL_ID = "mlx-community/Qwen3-VL-32B-Instruct-4bit"
 
 
 def _resize_for_vlm(img: Image.Image, max_width: int) -> Image.Image:
