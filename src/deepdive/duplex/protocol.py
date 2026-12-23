@@ -55,6 +55,17 @@ class UserDirectiveMessage(BaseModel):
     is_initial_goal: bool = False
 
 
+class AudioChunkMessage(BaseModel):
+    """Upstream 16kHz mono float32 PCM audio chunk for native omni-modal streaming."""
+
+    type: Literal["audio_chunk"] = "audio_chunk"
+    chunk_id: int
+    sample_rate: int = 16000
+    pcm_f32_b64: str
+    rms: float = 0.0
+    is_speech: bool = False
+
+
 # ==============================================================================
 # Downstream messages: AI Agent Server -> Browser Node
 # ==============================================================================
@@ -123,3 +134,7 @@ class AgentStateMessage(BaseModel):
     vlm_ms: float = 0.0
     model_a_name: str = ""
     model_b_name: str = ""
+    kv_tokens: int = 0
+    listen_count: int = 0
+    evicted_units: int = 0
+    duplex_mode: str = ""

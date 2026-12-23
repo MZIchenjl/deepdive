@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 import websockets
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
@@ -19,6 +20,7 @@ from ..screencast import FrameRecord, ScreencastEngine, frame_diff
 from .protocol import (
     ActionAckMessage,
     AgentStateMessage,
+    AudioChunkMessage,
     CancelMessage,
     CommandMessage,
     FrameMessage,
@@ -143,6 +145,7 @@ class DuplexBrowserNode:
         self._last_push_ts = 0.0
         self._frames_pushed = 0
         self._directive_seq = 0
+        self._audio_chunk_seq = 0
 
         self._current_action_task: Optional[asyncio.Task] = None
         self._done_event = asyncio.Event()
@@ -277,6 +280,87 @@ class DuplexBrowserNode:
         if not is_initial_goal:
             self._set_hud("SELF HEAL", f"中途干预：{text}", "")
         await self._ws_send(msg.model_dump_json())
+
+    async def send_audio_chunk(
+        self,
+        pcm_f32: np.ndarray,
+        *,
+        sample_rate: int = 16000,
+        speech_rms_threshold: float = 0.012,
+        force_speech: bool = False,
+    ) -> None:
+        arr = np.asarray(pcm_f32, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=-1)
+        if arr.size == 0:
+            return
+        rms = float(np.sqrt(np.mean(np.square(arr))))
+        is_speech = force_speech or (rms >= speech_rms_threshold)
+        self._audio_chunk_seq += 1
+        msg = AudioChunkMessage(
+            chunk_id=self._audio_chunk_seq,
+            sample_rate=sample_rate,
+            pcm_f32_b64=base64.b64encode(arr.tobytes()).decode("ascii"),
+            rms=round(rms, 5),
+            is_speech=is_speech,
+        )
+        if is_speech:
+            self._set_hud("SELF HEAL", f"实时语音输入 chunk #{self._audio_chunk_seq}", f"rms={rms:.3f}")
+        await self._ws_send(msg.model_dump_json())
+
+    async def send_audio_file(self, wav_path: str | Path) -> None:
+        from scipy.io import wavfile
+        from scipy.signal import resample_poly
+
+        sr, data = wavfile.read(str(wav_path))
+        if np.issubdtype(data.dtype, np.integer):
+            max_val = float(np.iinfo(data.dtype).max)
+            pcm = data.astype(np.float32) / max_val
+        else:
+            pcm = data.astype(np.float32)
+        if pcm.ndim > 1:
+            pcm = pcm.mean(axis=-1)
+        if sr != 16000:
+            g = math.gcd(int(sr), 16000)
+            pcm = resample_poly(pcm, 16000 // g, int(sr) // g).astype(np.float32)
+
+        # Stream in 1-second chunks matching MiniCPM-o 4.5 TDM cadence
+        chunk_samples = 16000
+        for start in range(0, len(pcm), chunk_samples):
+            if self._done_event.is_set():
+                break
+            seg = pcm[start : start + chunk_samples]
+            await self.send_audio_chunk(seg, sample_rate=16000, force_speech=True)
+            if start + chunk_samples < len(pcm):
+                await asyncio.sleep(0.25)
+
+    async def _upstream_mic_loop(self) -> None:
+        import sounddevice as sd
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=8)
+
+        def _cb(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            del frames, time_info, status
+            chunk = indata[:, 0].copy()
+            loop.call_soon_threadsafe(lambda: q.put_nowait(chunk) if not q.full() else None)
+
+        stream = sd.InputStream(
+            samplerate=16000,
+            channels=1,
+            dtype="float32",
+            blocksize=16000,
+            callback=_cb,
+        )
+        with stream:
+            while not self._done_event.is_set():
+                try:
+                    chunk = await asyncio.wait_for(q.get(), timeout=0.5)
+                    await self.send_audio_chunk(chunk, sample_rate=16000)
+                except asyncio.TimeoutError:
+                    continue
+                except asyncio.CancelledError:
+                    break
 
     async def _query_viewport_meta(self) -> tuple[float, float]:
         try:
@@ -686,7 +770,14 @@ class DuplexBrowserNode:
                     self._set_hud("SELF HEAL", f"双工中断：{cancel.reason}", "正在取消进行中的动作...")
                 elif mtype == "agent_state":
                     st = AgentStateMessage(**data)
-                    if st.phase == "thinking":
+                    if st.phase == "observing":
+                        kv_info = f"KV={st.kv_tokens}tok | listen={st.listen_count}" if st.kv_tokens else ""
+                        self._set_hud(
+                            "VLM SCAN",
+                            f"[{st.model_a_name}] 持续流式观测（帧 #{st.based_on_frame_id}）{st.thought}",
+                            f"{kv_info} | 记忆：{st.memory or '(观察中)'}",
+                        )
+                    elif st.phase == "thinking":
                         if st.model_b_name:
                             # Keep previous dual column context visible while marking next step thinking
                             prev = self._last_dual_panel
@@ -704,9 +795,10 @@ class DuplexBrowserNode:
                             )
                             self._set_hud("DUAL COMPARE", f"Step #{st.step} 双模型推理中", dual=thinking_dual)
                         else:
+                            kv_tag = f" | KV={st.kv_tokens}tok" if st.kv_tokens else ""
                             self._set_hud(
                                 "VLM SCAN",
-                                f"[{st.model_a_name}] Step #{st.step} 思考中（基于帧 #{st.based_on_frame_id}）",
+                                f"[{st.model_a_name}] Step #{st.step} 思考中（基于帧 #{st.based_on_frame_id}{kv_tag}）",
                                 f"当前记忆：{st.memory or '(初始观测)'}",
                             )
                     elif st.phase == "failed" and not self._done_event.is_set():
@@ -724,6 +816,8 @@ class DuplexBrowserNode:
         *,
         initial_goal: str,
         scheduled_directives: list[tuple[float, str]] | None = None,
+        scheduled_audio: list[tuple[float, str]] | None = None,
+        enable_mic: bool = False,
         timeout_sec: float = 240.0,
     ) -> DuplexSessionResult:
         t0 = time.perf_counter()
@@ -758,6 +852,17 @@ class DuplexBrowserNode:
                         if not self._done_event.is_set():
                             await self.send_directive(txt, is_initial_goal=False)
                     directive_tasks.append(asyncio.create_task(_delayed(delay_s, text)))
+
+            if scheduled_audio:
+                for delay_s, wav_path in scheduled_audio:
+                    async def _delayed_audio(d: float, wp: str) -> None:
+                        await asyncio.sleep(d)
+                        if not self._done_event.is_set():
+                            await self.send_audio_file(wp)
+                    directive_tasks.append(asyncio.create_task(_delayed_audio(delay_s, wav_path)))
+
+            if enable_mic:
+                directive_tasks.append(asyncio.create_task(self._upstream_mic_loop()))
 
             try:
                 await asyncio.wait_for(self._done_event.wait(), timeout=timeout_sec)
