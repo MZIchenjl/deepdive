@@ -3,66 +3,87 @@
 ## 测试基准
 
 - **硬件**：MacBook Pro · Apple M5 Max（40C GPU / Metal 4）· 128 GB 统一内存
-- **架构**：
-  - **Qwen3-VL 基线**：Chrome CDP `Page.startScreencast`（`1280×800`, 1×）+ 持久 WebSocket 全双工通道 + 本地 `mlx-vlm` 单帧无状态推理（`max_width=768`）
-  - **MiniCPM-o 4.5 原生流式全双工**：同 WebSocket 协议（增量支持 16kHz PCM `audio_chunk` 上行）+ 自研 MLX 增量 `KVCache` 解码器 + 头部 System Prompt 锁定 + 单元级 RoPE 相位压缩滑窗 + 64-token Resampler（`scale_resolution=728`, `max_slice_nums=1`）+ 流式 Whisper KV Cache 音频编码器
-- **控制协议**：完全一致的通用标准 JSON 原子原语（`{"m":"...","actions":[{"op":"click|scroll|type|key|...",...}]}`），零页面/布局先验，纯像素坐标点击（关闭 DOM 吸附与选择器缓存）
-- **测试场景**：2 列动态分页加载随机商城（20 件商品，每页 6 件异步加载，`seed=19950`）；随机抽取 3 件目标商品（`#18 MiniVac 无线车载吸尘器`、`#19 FlexStand 铝合金笔记本支架`、`#20 GlowWatch 智能运动手表`，应付总额 `¥1467`），要求自主找齐加购、打开购物车并完成支付
+- **架构与 HUD**：
+  - **Qwen3-VL / JSON 基线（`--backend qwen`）**：Chrome CDP `Page.startScreencast`（`1280×800`, 1×）+ 持久 WebSocket 全双工通道 + 本地 `mlx-vlm` 单帧无状态 JSON 推理（含红十字重瞄自纠、滚动历史压缩、视觉 `done` 验收门控与可选 `DFlash2` 投机解码）
+  - **FlashCUA 内核移植（`--backend flashcua`）**：基于 `Pranjal2041/FlashCUA` 的 RIL 极简动作语言（`«click!X,Y»`、`«scroll!-6»`）+ 流式解析与边解码边执行（`stream_op`）+ 按模型适配原生像素/0..999 坐标系 + 3D MRoPE 增量多模态 KV Cache + 后台缩图与轮间 AOT 历史压缩（`shrink_ahead`）+ 空闲帧预热（`prime`）
+  - **MiniCPM-o 4.5 原生流式全双工（`--backend minicpmo`）**：自研 MLX 增量 `KVCache` 解码器 + 头部 System Prompt 锁定 + RoPE 滑窗 + 64-token Resampler + 16kHz 流式 Whisper 音频编码器
+  - **LivePilot 双层全双工总线（`--backend livepilot`）**：参考 `OpenBMB/CPM-o-Desktop` 的前后台解耦架构——前台 MiniCPM-o（支持 `MiniCPM-o 5.5` `llama.cpp-omni` SSE 流或本地 MLX `MiniCPM-o 4.5`）持续监听 16kHz 语音并做意图抢占，通过异步 AgentBus 实时重定向后台 FlashCUA（`Qwen4-35B-A3B`）视觉执行
+  - **录屏 HUD**：全部 14 份视频均按新底部 HUD（`1280×920`，顶部无遮挡，44px 高对比度目标/干预条位于视口下方、动作遥测栏上方）同一天同环境重录
+- **测试场景**：2 列动态分页加载多数量步进器商城（20 件商品，每页 6 件异步加载，`seed=19950`）；抽取 3 件末尾商品（`#18 MiniVac 无线车载吸尘器`、`#19 FlexStand 铝合金笔记本支架`、`#20 GlowWatch 智能运动手表`，各 1 件，应付总额 `¥1467`），零页面先验、纯像素坐标控制，要求自主找齐加购、打开购物车并完成支付
 
 ---
 
-## 实测对比
+## 实测对比（全部 14 份新底部 HUD 录屏，同一基准 `seed=19950`，目标 3 件 `¥1467`）
 
-| 方案 / 模型 | 参数形态（激活） | 推理形态 | 单步耗时（视觉 / 增量Prefill / 解码） | 总步数 | 总墙钟耗时 | 真实结果（后端订单核对） | 过程录屏 |
+### 一、新模型与 FlashCUA / DFlash2 矩阵（均从 `~/.lmstudio/models` 离线加载）
+
+| 方案 / 模型 | 参数形态（激活） | 推理与协议形态 | 单步耗时（均值 / 细分） | 总步数 | 总墙钟耗时 | 真实结果（后端订单核对） | 新录屏（底部 HUD） |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
-| 传统云端截图 CUA（参考量级） | 云端大模型 | 单帧无状态 | 3.0 ~ 8.0 s | — | — | — | — |
-| **`Qwen3-VL-8B-Instruct-4bit`** | 8B 稠密 | 单帧无状态 | **0.53 ~ 0.82 s** | 20 | **17.21 s** | 未完成（`max_steps`，误点卡片整框导致未加购） | [qwen3_vl_8b.mp4](./reports/videos/qwen3_vl_8b.mp4) |
-| **`Qwen3-VL-30B-A3B-Instruct-4bit`** | **30B MoE（3B 激活）** | 单帧无状态 | **0.51 ~ 0.84 s**（`batch(5)` 1.21 s） | **8** | **9.79 s** | **走完支付下单**（`ORD-8801 ¥219`，仅加中 1/3 件：第 5 步批点底行两件横坐标左偏到价格区） | [qwen3_vl_30b_a3b.mp4](./reports/videos/qwen3_vl_30b_a3b.mp4) |
-| **`Qwen3-VL-32B-Instruct-4bit`** | 32B 稠密 | 单帧无状态 | **2.34 ~ 3.69 s**（`batch(2)` 4.16 s） | **11** | **37.05 s** | **精确通过**（`ORD-8801 ¥1467`，3/3 件全部命中） | [qwen3_vl_32b.mp4](./reports/videos/qwen3_vl_32b.mp4) |
-| **`MiniCPM-o-4_5-4bit` (`kv_stream`)** | 9B Omni（Qwen3-8B） | **64-tok 增量 KV** | **0.47 s**（111 / **59** / 299 ms） | 20 | **16.57 s** | 未完成（`max_steps`，JSON 20/20 合法，但滚轮方向符号反为 `-100` 顶在顶部未翻转） | [minicpmo_kv_stream.mp4](./reports/videos/minicpmo_kv_stream.mp4) |
-| **`MiniCPM-o-4_5-4bit` (`native_duplex`)** | 9B Omni（Qwen3-8B） | **`<unit>` + `<\|listen\|>/<\|speak\|>`** | **0.43 s**（107 / **36** / 284 ms） | 10 | **6.13 s** | 未完成（`max_steps`，JSON 8/10 合法、购物车坐标 `[935,47]` 精确命中，但凭先验幻想不存在的搜索框） | [minicpmo_native_duplex.mp4](./reports/videos/minicpmo_native_duplex.mp4) |
+| **`Qwen4-35B-A3B-MLX-6bit`（FlashCUA `low`）** | **35B MoE（3B 激活）** | **RIL + 3D MRoPE 增量 KV + AOT 压缩**（原生像素，`effort=low`） | **均 1.27 s**（TTFT **386 ms**；84 / 298 / 848 ms） | **16** | **29.19 s** | **精确通过（全场最快精确通过）**（`ORD-8801 ¥1467`，3/3；RIL 16/16，incKV 15/16，AOT 1→1） | [flashcua_qwen4_35b_a3b.mp4](./reports/videos/flashcua_qwen4_35b_a3b.mp4) |
+| **`Qwen4-35B-A3B-MLX-6bit`（FlashCUA `off`）** | 35B MoE（3B 激活） | RIL + 3D MRoPE 增量 KV + AOT（原生像素，`effort=off`） | **均 0.60 s**（85 / 338 / **144 ms**，TTFT 427 ms） | 25 | 34.22 s | 未完成（`max_steps`；RIL 25/25，incKV 24/25，AOT 3→2；无思考适合短反应不适合长程 3 件规划） | [flashcua_qwen4_35b_a3b_effort_off.mp4](./reports/videos/flashcua_qwen4_35b_a3b_effort_off.mp4) |
+| **`Qwen4-35B-A3B-MLX-6bit`（JSON + DFlash2）** | 35B MoE + 754MB DFlash2 | 单帧无状态 JSON + `DFlash2 (b=5)` | 均 ~1.96 s | 19 | 45.06 s | **精确通过**（`ORD-8801 ¥1467`，3/3 全命中） | [qwen4_35b_a3b_json_dflash2.mp4](./reports/videos/qwen4_35b_a3b_json_dflash2.mp4) |
+| **`Inkling-2-Mini-MLX-8bit`（FlashCUA `low`）** | 轻量循环 MoE（NVFP4 专家） | RIL + 有界多图历史（原生像素，`effort=low`） | 均 2.73 s（prefill 1.66 s / dec 1.06 s） | **13** | **51.64 s** | **精确通过**（`ORD-8801 ¥1467`，3/3 全命中；RIL 13/13，开启微思考后完整克服重复点 `+` 问题） | [flashcua_inkling2_mini_effort_low.mp4](./reports/videos/flashcua_inkling2_mini_effort_low.mp4) |
+| **`Inkling-2-Mini-MLX-8bit`（FlashCUA `off`）** | 轻量循环 MoE（NVFP4 专家） | RIL + 有界多图历史（原生像素，`effort=off`） | 均 1.84 s（解码仅 **139 ms**） | 20 | 40.47 s | 未完成（`max_steps`；RIL 20/20，复现 FlashCUA 报告的 ~40px 纵向偏置，无思考连点 `+`） | [flashcua_inkling2_mini.mp4](./reports/videos/flashcua_inkling2_mini.mp4) |
+| **`Muse-Glimmer-1.5-30B-MLX-4bit`（FlashCUA `off`）** | 30B 稠密 | RIL + 有界多图历史（0..999，`effort=off`） | 均 4.08 s（prefill 3.84 s / dec **232 ms**） | **11**（零失误） | **52.58 s** | **精确通过**（`ORD-8801 ¥1467`，3/3；**无思考仍 11/11 零误点一次打穿**） | [flashcua_muse_glimmer_30b_effort_off.mp4](./reports/videos/flashcua_muse_glimmer_30b_effort_off.mp4) |
+| **`Muse-Glimmer-1.5-30B-MLX-4bit`（FlashCUA `low`）** | 30B 稠密 | RIL + 有界多图历史（0..999，`effort=low`） | 均 4.83 s（prefill 4.06 s / dec 0.76 s） | **11**（零失误） | 60.23 s | **精确通过**（`ORD-8801 ¥1467`，3/3 全命中；11/11 零误点） | [flashcua_muse_glimmer_30b.mp4](./reports/videos/flashcua_muse_glimmer_30b.mp4) |
+
+### 二、Qwen3-VL 基线与 MiniCPM-o / LivePilot 全双工矩阵
+
+| 方案 / 模型 | 参数形态（激活） | 推理与协议形态 | 单步耗时（均值 / 细分） | 总步数 | 总墙钟耗时 | 真实结果（后端订单核对） | 新录屏（底部 HUD） |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| **`Qwen3-VL-32B-Instruct-4bit`** | 32B 稠密 | 单帧无状态 JSON（`max_width=768`） | 均 ~4.5 s | **9** | 48.35 s | **精确通过**（`ORD-8801 ¥1467`，3/3 全命中） | [qwen3_vl_32b.mp4](./reports/videos/qwen3_vl_32b.mp4) |
+| **`Qwen3-VL-30B-A3B-Instruct-4bit`** | 30B MoE（3B 激活） | 单帧无状态 JSON（`max_width=768`） | 均 ~1.2 s | 20 | 29.97 s | 未完成（`max_steps`；升级为多数量步进器 UI 后，加购 GlowWatch 后对其余两件按钮点偏） | [qwen3_vl_30b_a3b.mp4](./reports/videos/qwen3_vl_30b_a3b.mp4) |
+| **`Qwen3-VL-8B-Instruct-4bit`** | 8B 稠密 | 单帧无状态 JSON（`max_width=768`） | 均 ~0.8 s | 20 | 20.69 s | 未完成（`max_steps`） | [qwen3_vl_8b.mp4](./reports/videos/qwen3_vl_8b.mp4) |
+| **`MiniCPM-o-4_5-4bit` (`kv_stream`)** | 9B Omni（Qwen3-8B） | 64-tok 增量 KV（`scale_resolution=728`） | **0.40 s**（106 / **59** / 230 ms） | 20 | 13.34 s | 未完成（`max_steps`；升级多数量目标提示词后输出空 `actions:[]`，9B 难以胜任多步精操作） | [minicpmo_kv_stream.mp4](./reports/videos/minicpmo_kv_stream.mp4) |
+| **`MiniCPM-o-4_5-4bit` (`native_duplex`)** | 9B Omni（Qwen3-8B） | `<unit>` + `<\|listen\|>/<\|speak\|>` | **0.25 s**（102 / **36** / 116 ms） | 10 | 5.33 s | 未完成（`max_steps`；延迟全场最低，适合做前台感知层） | [minicpmo_native_duplex.mp4](./reports/videos/minicpmo_native_duplex.mp4) |
+| **`MiniCPM-o-4_5-4bit`（语音注入测试）** | 9B Omni | 16kHz 语音流注入（`t=2.0s`, 4 chunks） | **0.39 s**（104 / 58 / 223 ms） | 10 | 7.77 s | 收到 4 个实时 `audio_chunk`（单模型 9B 动作规划能力受限） | [minicpmo_voice_interrupt.mp4](./reports/videos/minicpmo_voice_interrupt.mp4) |
+| **`LivePilot`（MiniCPM-o 前台 + Qwen4 FlashCUA 后台）** | **9B Omni 前台 + 35B-A3B MoE 后台** | **异步 AgentBus 双层全双工语音抢占**（`t=3.5s` 注入“停止购物，现在打开购物车”） | 均 1.04 s（TTFT 656 ms，正常滚屏 595~734 ms） | **6** | **8.81 s** | **语音抢占精确成功**（前台完整转写指令并经 Bus 抢占第 5 步，第 6 步直接打开购物车并视觉确认退出，RIL 6/6） | [livepilot_o45_qwen4_voice_interrupt.mp4](./reports/videos/livepilot_o45_qwen4_voice_interrupt.mp4) |
 
 ---
 
-## MiniCPM-o 4.5 原生流式全双工专项实测
+## 核心工程结论
 
-除上述商城端到端基准外，对 `MiniCPM-o-4_5-4bit`（6.14 GB，不含 TTS 权重）的流式全双工内核做了专项验证：
+1. **全场综合速度 × 精度冠军：`Qwen4-35B-A3B-MLX-6bit` + FlashCUA（`effort=low`）**
+   - **29.19 秒 / 16 步**精确完成全部 3 件末尾商品加购与支付，比同模型 JSON 基线（45.06 s）快 **35%**，比旧精度标杆 `Qwen3-VL-32B`（48.35 s）快 **40%**。
+   - **3D MRoPE 增量多模态 KV + AOT 轮间压缩**把 TTFT 锁在 **386 ms**（视觉 84 ms + 增量 prefill 298 ms），AOT 后台预热 1→1 零卡顿。
+   - 对比 `effort=off`（**603 ms/步**，解码仅 144 ms，但 25 步未走完长程 3 件）：印证 FlashCUA 对 Qwen4 默认启用 `effort=low` 的合理性——极短反应任务用 `off`，多步长程流程用 `low`。
 
-- **增量 KV Prefill 优势显著**：Resampler 固定每帧 64 visual tokens（即使 `scale_resolution=728`），增量 prefill 仅 **34 ~ 64 ms/步**，静默 `<|listen|>` tick 仅 **~43 ms（pre 33 ms + dec 10 ms）**，单步总延迟 **0.43 ~ 0.47 s**（全表最快）。
-- **RoPE 相位压缩滑窗实测稳定**：在 `kv_window=700..1000 (6 units)` 压力下运行 12 步，触发 **2 次滑窗淘汰（丢弃 8 units / 774 tokens）**，KV 稳定控制在 `669 ~ 978` tokens、prefill 锁死在 `34 ~ 37 ms`；淘汰后无乱码，仍准确记住锁定在 KV 头部的全部 3 件目标商品并精准定位右上角购物车图标 `[935, 47]`（真实范围 `[894, 14, 978, 64]`）。
-- **原生 `<|listen|>` / `<|speak|>` 门控与 16kHz 流式语音打断**：
-  - 3.05 秒 16kHz 中文语音（“停止购物，现在打开购物车”）经 Whisper KV Cache 编码仅耗时 **18 ms**，端到端完整准确转写；
-  - 在 `native_duplex` 1s TDM 节拍下，静默期 `p_listen = 0.9924`，说话过程中保持 `p_listen = 0.9924 ~ 0.9954` 不抢话，话音落下瞬间 `p_speak` 跃升 **67 倍**（`0.0061 -> 0.4073`）；
-  - 商城运行至 2.0s 时流式注入该 16kHz WAV（[minicpmo_voice_interrupt.mp4](./reports/videos/minicpmo_voice_interrupt.mp4)），服务端立即收到 4 个 `audio_chunk` 并触发抢占，第 3 步立刻中止浏览并将状态切换至购物车。
-- **客观能力边界（为何未能在 20 步内完成商城下单）**：
-  - **9B Omni 模型并非 GUI Computer-Use 专精模型**：在复杂长程视觉决策（纠正滚轮正负号、无搜索框时不产生操作幻觉、密集两列卡片内小按钮坐标）上与 `Qwen3-VL-8B` 同处 8B 梯队，明显弱于 `Qwen3-VL-30B-A3B` / `32B`。
-  - **架构互补价值**：MiniCPM-o 4.5 的最佳定位是**前端全双工音视频感知/语音打断/监听门控层**（40ms 级增量感知 + 18ms 语音理解），与后端高精度视觉规划/定位模型（如 `Qwen3-VL-30B-A3B` / `32B`）协同，而非单靠 9B Omni 硬扛高精度多步 GUI 点击。
+2. **零失误精度标杆：`Muse-Glimmer-1.5-30B-MLX-4bit`（即使 `effort=off` 也 11/11 零误点！）**
+   - 无论是 `effort=low`（60.23 s）还是 **`effort=off`（52.58 s，解码仅 232 ms）**，都以 **11 步零误点、零重试**一次打穿 3/3 精确支付，视觉 grounding 极稳；主要耗时在无状态 30B 稠密多图 prefill（~3.8 s）。
 
----
+3. **轻量惊喜：`Inkling-2-Mini-MLX-8bit`（`effort=low` 逆袭 13 步精确通过！）**
+   - `effort=off` 时解码极快（139 ms），但复现了 FlashCUA 官方记录的 ~40 px 纵向偏置并在无思考下重复点击 `+` 步进器；
+   - 开启 **`effort=low`**（`Thinking effort level: 0.2`）配合有界多图历史后，仅用 **13 步 / 51.64 s** 即实现 3/3 精确支付（`ORD-8801 ¥1467`），性价比非常突出。
 
-## 核心结论
+4. **`DFlash2` 投机解码在 Apple Silicon MLX 上的适用边界**
+   - 已完整适配 `incoai/Qwen4-35B-A3B-DFlash2`（处理 SpecForge `is_causal: true` 与 `mlx_vlm 0.8.5` Qwen4 verifier 兼容问题，解锁 `block_size=5/8`）。
+   - 在 80-token 代码/长文本上 `DFlash2 (b=5)` 稳定提速（`75.8 → 81.6 tok/s`，`3.33 tok/round`，输出逐字一致）；但在 10~40 token 的高熵坐标 CUA 步中，BF16 草稿前向开销抵消了收益（45.06 s vs FlashCUA RIL 29.19 s）。
 
-- **速度天花板：`Qwen3-VL-30B-A3B`（MoE）最快** — 仅激活 3B 参数让单步压到 **0.51~0.84 s**（甚至快于 8B 稠密），且具备 30B 级流程规划能力，**8 步 / 9.79 秒**走完滚动分页 → 加购 → 开购物车 → 结算 → 支付全链路；但在单帧批吐 5 动作时，底行小按钮的横向坐标精度与最终订单核验严谨度仍弱于 32B 稠密。
-- **精度天花板：`Qwen3-VL-32B`（稠密）最稳** — 零先验、零 DOM 辅助下 **11 步 / 37.05 秒**零失误完成全部 3 件末尾商品加购与支付，订单 100% 精确一致；受 32B 稠密显存带宽上限约束（~28 tok/s），速度约为 MoE 的 1/4。
-- **`Qwen3-VL-8B`（稠密）**：速度和 MoE 相近，但长程流程规划和密集 UI 细粒度按钮定位明显掉队。
-- **工程落地与动态算力结论**：
-  - **为什么不能靠推理期动态调大 MoE `top_k` 换精度**：`Qwen3-VL-30B-A3B` 每层共 128 专家、路由与残差流按固定 `num_experts_per_tok = 8` 训练对齐；推理期硬改大 `top_k` 会混入低置信度专家，带宽翻倍反而容易掉精度。
-  - **真正有效的动态算力路径**：① **快慢双模型路由**（`30B-A3B` 跑 ~0.5 s/步主循环，仅在 `NO_CHG`/循环/最终 `done` 断言时路由 `32B` 复核）；② **动态分辨率**（浏览用 `768px`，点空或密集点击单帧切 `1280px`）；③ **动态思考预算**（Thinking 模型的 `thinking_budget` 按步骤难度开关）。
+5. **MiniCPM-o 5.5 & LivePilot 架构验证**
+   - [livepilot_o45_qwen4_voice_interrupt.mp4](./reports/videos/livepilot_o45_qwen4_voice_interrupt.mp4) 实测证明了“MiniCPM-o 前台实时语音监听 + AgentBus + Qwen4 FlashCUA 后台毫秒级精准执行”双层架构的有效性（8.81 s 完成中途语音抢占并打开购物车）。
+   - [src/deepdive/minicpmo/o55_client.py](./src/deepdive/minicpmo/o55_client.py) 已按 `OpenBMB/llama.cpp-omni`（`server-omni.cpp`）真实 SSE 路由完成接入，本地启动 `MiniCPM-o 5.5`（`llama-omni-server :19095`）后加 `--omni-url http://127.0.0.1:19095` 即可无缝切换前台模型；`MiniCPM-V 4.7` 已完成家族识别与模板接入，下载 MLX 权重即可直接测试。
 
 ---
 
 ## 复现命令
 
 ```bash
-# 对比播放三份独立录屏
-open reports/videos/qwen3_vl_8b.mp4 reports/videos/qwen3_vl_30b_a3b.mp4 reports/videos/qwen3_vl_32b.mp4
+# 查看本地 ~/.lmstudio/models 已安装模型
+uv run deepdive-duplex --list-models
 
-# 独立复跑 Qwen3-VL（省略 seed 则每次全随机）
-uv run deepdive-duplex --model mlx-community/Qwen3-VL-8B-Instruct-4bit --max-width 768
-uv run deepdive-duplex --model mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit --max-width 768
-uv run deepdive-duplex --model mlx-community/Qwen3-VL-32B-Instruct-4bit --max-width 768
+# 最快精确通过：Qwen4-35B-A3B + FlashCUA RIL + 3D MRoPE 增量 KV + AOT（16步 / 29.19s）
+uv run deepdive-duplex --backend flashcua --model Qwen4-35B-A3B-MLX-6bit --effort low \
+  --catalog-seed 19950 --target-seed 19950 --num-targets 3 --min-qty 1 --max-qty 1 --max-width 800
 
-# 复跑 MiniCPM-o 4.5 双轨全双工（增量 KV / 原生 <unit>）
-uv run deepdive-duplex --backend minicpmo --duplex-mode kv_stream --json-guide --scale-resolution 728 --catalog-seed 19950 --target-seed 19950
-uv run deepdive-duplex --backend minicpmo --duplex-mode native_duplex --json-guide --scale-resolution 728 --catalog-seed 19950 --target-seed 19950
+# 零失误标杆：Muse-Glimmer-1.5-30B（effort=off 仅 11 步 / 52.58s 零误点）
+uv run deepdive-duplex --backend flashcua --model Muse-Glimmer-1.5-30B-MLX-4bit --effort off \
+  --catalog-seed 19950 --target-seed 19950 --num-targets 3 --min-qty 1 --max-qty 1 --max-width 800
+
+# 轻量精确通过：Inkling-2-Mini（effort=low，13 步 / 51.64s）
+uv run deepdive-duplex --backend flashcua --model Inkling-2-Mini-MLX-8bit --effort low \
+  --catalog-seed 19950 --target-seed 19950 --num-targets 3 --min-qty 1 --max-qty 1 --max-width 800
+
+# LivePilot 双层全双工语音抢占（本地 MiniCPM-o 4.5 前台，或加 --omni-url 切 MiniCPM-o 5.5）
+uv run deepdive-duplex --backend livepilot --model Qwen4-35B-A3B-MLX-6bit --omni-model MiniCPM-o-4_5-4bit --mic
+uv run deepdive-duplex --backend livepilot --model Qwen4-35B-A3B-MLX-6bit --omni-url http://127.0.0.1:19095 --mic
 ```

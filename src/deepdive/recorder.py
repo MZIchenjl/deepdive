@@ -16,7 +16,8 @@ from .screencast import FrameRecord
 
 HUD_HEIGHT = 76  # Compact single-model bottom bar (even dims for H.264)
 DUAL_HUD_HEIGHT = 152  # Dual-model side-by-side comparison bottom bar
-TOP_PIN_HEIGHT = 36  # Clean top target-only banner (never obscures viewport)
+GOAL_BAR_HEIGHT = 44  # High-contrast target goal strip inside the bottom HUD (even dims for H.264)
+TOP_PIN_HEIGHT = GOAL_BAR_HEIGHT  # Backward-compatible alias
 
 COLOR_MODEL_A = (14, 165, 233)  # Cyan-blue for Model A
 COLOR_MODEL_B = (245, 158, 11)  # Amber-orange for Model B
@@ -115,7 +116,7 @@ class VideoRecorder:
         self._font_detail = _load_font(14)
         self._font_label = _load_font(13)
         self._font_timer = _load_font(17)
-        self._font_pin = _load_font(15)
+        self._font_pin = _load_font(18)
         self._font_col_head = _load_font(15)
         self._font_col_act = _load_font(14)
         self._font_col_thought = _load_font(13)
@@ -205,63 +206,61 @@ class VideoRecorder:
         overlay_age_sec: float,
         elapsed_sec: float,
         pinned_goal: str = "",
-        has_top_bar: bool = False,
+        has_goal_bar: bool = False,
+        has_top_bar: Optional[bool] = None,
         hud_h: int = HUD_HEIGHT,
     ) -> Image.Image:
-        top_h = TOP_PIN_HEIGHT if has_top_bar else 0
-        out_h = top_h + self.height + hud_h
+        show_goal_bar = has_goal_bar if has_top_bar is None else bool(has_top_bar)
+        goal_h = GOAL_BAR_HEIGHT if show_goal_bar else 0
+        out_h = self.height + goal_h + hud_h
         canvas = Image.new("RGB", (self.width, out_h), (15, 23, 42))
         if viewport_img.size != (self.width, self.height):
             viewport_img = viewport_img.resize((self.width, self.height), Image.Resampling.BILINEAR)
-        canvas.paste(viewport_img, (0, top_h))
+        canvas.paste(viewport_img, (0, 0))
 
         draw = ImageDraw.Draw(canvas)
-
-        # Optional top pinned banner (clean product names only)
-        if has_top_bar:
-            draw.rectangle((0, 0, self.width, top_h), fill=(17, 24, 39))
-            draw.line((0, top_h - 1, self.width, top_h - 1), fill=(56, 189, 248), width=2)
-            pin_fit = _truncate_to_width(draw, pinned_goal or "", self._font_pin, self.width - 36)
-            draw.text((18, 9), pin_fit, fill=(248, 250, 252), font=self._font_pin)
 
         # Draw on-viewport visual overlays (supports multiple colored model boxes & crosshairs)
         if overlay is not None:
             show_ephemeral = (overlay.ephemeral_ttl_sec <= 0.0) or (overlay_age_sec <= overlay.ephemeral_ttl_sec)
             if show_ephemeral:
                 for idx, (x1, y1, x2, y2, lbl, rgb) in enumerate(overlay.boxes):
-                    oy1, oy2 = y1 + top_h, y2 + top_h
-                    draw.rectangle((x1, oy1, x2, oy2), outline=rgb, width=4)
+                    draw.rectangle((x1, y1, x2, y2), outline=rgb, width=4)
                     if lbl:
                         # Offset second model label to bottom of box if overlapping
                         tw = int(draw.textlength(lbl, font=self._font_label))
                         bx = max(4, min(self.width - tw - 18, x1))
-                        by = max(top_h + 4, oy1 - 24) if idx == 0 else min(top_h + self.height - 24, oy2 + 4)
+                        by = max(4, y1 - 24) if idx == 0 else min(self.height - 24, y2 + 4)
                         draw.rounded_rectangle((bx, by, bx + tw + 14, by + 21), radius=5, fill=rgb)
                         draw.text((bx + 7, by + 3), lbl, fill=(255, 255, 255), font=self._font_label)
 
                 for idx, (px, py, lbl, rgb) in enumerate(overlay.clicks):
-                    opy = py + top_h
-                    draw.ellipse((px - 22, opy - 22, px + 22, opy + 22), outline=rgb, width=2)
-                    draw.ellipse((px - 12, opy - 12, px + 12, opy + 12), outline=rgb, width=4)
-                    draw.line((px - 26, opy, px + 26, opy), fill=rgb, width=3)
-                    draw.line((px, opy - 26, px, opy + 26), fill=rgb, width=3)
+                    draw.ellipse((px - 22, py - 22, px + 22, py + 22), outline=rgb, width=2)
+                    draw.ellipse((px - 12, py - 12, px + 12, py + 12), outline=rgb, width=4)
+                    draw.line((px - 26, py, px + 26, py), fill=rgb, width=3)
+                    draw.line((px, py - 26, px, py + 26), fill=rgb, width=3)
                     if lbl:
                         tw = int(draw.textlength(lbl, font=self._font_label))
                         lx = min(self.width - tw - 20, max(8, int(px + 20)))
-                        ly = max(top_h + 8, int(opy - 26)) if idx == 0 else min(top_h + self.height - 26, int(opy + 10))
+                        ly = max(8, int(py - 26)) if idx == 0 else min(self.height - 26, int(py + 10))
                         draw.rounded_rectangle((lx, ly, lx + tw + 14, ly + 21), radius=5, fill=rgb)
                         draw.text((lx + 7, ly + 3), lbl, fill=(255, 255, 255), font=self._font_label)
 
                 if overlay.scroll_arrow:
                     cx = self.width - 42
-                    cy = top_h + self.height // 2
+                    cy = self.height // 2
                     draw.rounded_rectangle((cx - 22, cy - 42, cx + 22, cy + 42), radius=12, fill=(14, 165, 233))
                     draw.line((cx, cy - 22, cx, cy + 18), fill=(255, 255, 255), width=5)
                     draw.polygon([(cx - 12, cy + 10), (cx + 12, cy + 10), (cx, cy + 26)], fill=(255, 255, 255))
 
-        y0 = top_h + self.height
+        # Bottom HUD panel: optional prominent Goal strip + telemetry/status HUD
+        hud_top = self.height
+        if show_goal_bar:
+            self._draw_goal_bar(draw, hud_top, goal_h, pinned_goal)
+
+        y0 = hud_top + goal_h
         draw.rectangle((0, y0, self.width, out_h), fill=(15, 23, 42))
-        draw.line((0, y0, self.width, y0), fill=(51, 65, 85), width=2)
+        draw.line((0, y0, self.width, y0), fill=(51, 65, 85), width=2 if not show_goal_bar else 1)
 
         mins = int(elapsed_sec // 60)
         secs = elapsed_sec % 60
@@ -273,6 +272,35 @@ class VideoRecorder:
             self._draw_single_hud(draw, y0, overlay, clock)
 
         return canvas
+
+    def _draw_goal_bar(
+        self,
+        draw: ImageDraw.ImageDraw,
+        y_top: int,
+        bar_h: int,
+        pinned_goal: str,
+    ) -> None:
+        raw = (pinned_goal or "").strip()
+        is_override = raw.startswith("[干预]")
+        label = "干预" if is_override else "目标"
+        body = raw[len("[干预]") :].strip() if is_override else raw
+        accent = (245, 158, 11) if is_override else (56, 189, 248)
+        pill_bg = (217, 119, 6) if is_override else (2, 132, 199)
+        text_rgb = (254, 240, 138) if is_override else (255, 255, 255)
+
+        draw.rectangle((0, y_top, self.width, y_top + bar_h), fill=(11, 18, 32))
+        draw.line((0, y_top, self.width, y_top), fill=accent, width=2)
+
+        pw = max(56, int(draw.textlength(label, font=self._font_badge)) + 20)
+        px1, py1 = 18, y_top + (bar_h - 26) // 2
+        draw.rounded_rectangle((px1, py1, px1 + pw, py1 + 26), radius=6, fill=pill_bg)
+        tw = int(draw.textlength(label, font=self._font_badge))
+        draw.text((px1 + (pw - tw) // 2, py1 + 5), label, fill=(255, 255, 255), font=self._font_badge)
+
+        text_x = px1 + pw + 14
+        max_w = self.width - text_x - 20
+        pin_fit = _truncate_to_width(draw, body, self._font_pin, max_w)
+        draw.text((text_x, y_top + (bar_h - 20) // 2), pin_fit, fill=text_rgb, font=self._font_pin)
 
     def _draw_single_hud(
         self,
@@ -380,9 +408,9 @@ class VideoRecorder:
         duration = max(0.5, t_end - t_start)
         total_out_frames = max(1, int(round(duration * fps)))
 
-        has_top_bar = bool(self._pinned_events)
+        has_goal_bar = bool(self._pinned_events)
         hud_h = DUAL_HUD_HEIGHT if self.dual_mode else HUD_HEIGHT
-        out_h = (TOP_PIN_HEIGHT if has_top_bar else 0) + self.height + hud_h
+        out_h = self.height + (GOAL_BAR_HEIGHT if has_goal_bar else 0) + hud_h
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -445,7 +473,7 @@ class VideoRecorder:
                     ov_age,
                     t - t_start,
                     pinned_goal=pin_text,
-                    has_top_bar=has_top_bar,
+                    has_goal_bar=has_goal_bar,
                     hud_h=hud_h,
                 )
                 proc.stdin.write(rendered.tobytes())
@@ -460,6 +488,7 @@ class VideoRecorder:
 
 
 def _truncate_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> str:
+    text = " ".join(text.splitlines()).strip()
     if draw.textlength(text, font=font) <= max_w:
         return text
     lo, hi = 0, len(text)

@@ -27,6 +27,7 @@ from .protocol import (
     FrameMessage,
     HelloMessage,
     ModelPrediction,
+    StreamOpMessage,
     UserDirectiveMessage,
 )
 
@@ -182,6 +183,11 @@ class DuplexBrowserNode:
         self._stale_frame_events = 0
         self._last_dual_panel: Optional[DualPanelInfo] = None
         self._initial_url: str = ""
+        # FlashCUA client-side clock, pointer, held keys, and last acted cmd tracking
+        self._clock_origin: float = time.perf_counter()
+        self._pointer_px: tuple[float, float] = (viewport_width / 2.0, viewport_height / 2.0)
+        self._held_keys: set[str] = set()
+        self._last_acted_cmd_id: int = 0
 
     @property
     def page(self) -> Page:
@@ -403,6 +409,10 @@ class DuplexBrowserNode:
     async def _push_frame_msg(self, rec: FrameRecord) -> None:
         assert self._screencast is not None
         scroll_y, max_scroll_y = await self._query_viewport_meta()
+        ptr_norm = [
+            round((self._pointer_px[0] / max(1, self.viewport_width)) * 1000.0, 1),
+            round((self._pointer_px[1] / max(1, self.viewport_height)) * 1000.0, 1),
+        ]
         msg = FrameMessage(
             frame_id=rec.seq,
             ts=rec.ts,
@@ -413,6 +423,10 @@ class DuplexBrowserNode:
             max_scroll_y=round(max_scroll_y, 1),
             viewport_height=self.viewport_height,
             jpeg_b64=base64.b64encode(rec.jpeg_bytes).decode("ascii"),
+            t_cap_ms=round((time.perf_counter() - self._clock_origin) * 1000.0, 2),
+            last_acted_cmd_id=self._last_acted_cmd_id,
+            pointer_norm=ptr_norm,
+            held_keys=sorted(self._held_keys),
         )
         await self._ws_send(msg.model_dump_json())
         self._last_pushed_frame_id = rec.seq
@@ -657,7 +671,29 @@ class DuplexBrowserNode:
                         consecutive_no_chg = 0
                         if idx < len(sub_actions):
                             sub_pre = self._screencast.latest_frame
-            elif cmd.action in ("double_click", "right_click", "hover", "drag", "goto", "back"):
+            elif cmd.action in (
+                "double_click",
+                "right_click",
+                "middle_click",
+                "hover",
+                "mousedown",
+                "mouseup",
+                "drag",
+                "goto",
+                "back",
+                "keydown",
+                "keyup",
+                "type_stream",
+            ):
+                if cmd.action in ("double_click", "right_click", "middle_click") and (
+                    "x" in params or "bbox" in params or "point" in params
+                ):
+                    px, py, _ = self._resolve_point_and_box(params)
+                    last_click_px = (px, py)
+                    last_click_norm = [
+                        round((px / self.viewport_width) * 1000.0, 1),
+                        round((py / self.viewport_height) * 1000.0, 1),
+                    ]
                 self._set_hud(
                     "CDP CLICK",
                     f"[{cmd.driver_name}] Cmd #{cmd.cmd_id} {cmd.action} | {cmd.thought}",
@@ -665,6 +701,15 @@ class DuplexBrowserNode:
                     dual=dual_panel,
                 )
                 await self._run_atomic_op(cmd.action, params)
+            elif cmd.action == "noop":
+                self._set_hud(
+                    "VLM SCAN",
+                    f"[{cmd.driver_name}] Cmd #{cmd.cmd_id} noop! | {cmd.thought}",
+                    f"VLM {cmd.vlm_ms:.0f}ms | Mem: {cmd.memory}",
+                    dual=dual_panel,
+                )
+            elif cmd.action in ("point", "mark", "arrow", "note", "clear"):
+                await self._run_overlay_op(cmd.action, params, cmd.driver_name)
             elif cmd.action == "wait":
                 ms = max(100, min(2000, int(params.get("ms", 400))))
                 self._set_hud(
@@ -710,11 +755,17 @@ class DuplexBrowserNode:
         local_changed_px: Optional[int] = None
         scroll_y_after = scroll_y_before
         max_scroll_y_after = 0.0
-        if status == "ok" and cmd.action not in ("done", "fail"):
-            await self._screencast.wait_for_settle(
-                since_ts=t0, min_wait_ms=45, quiet_ms=115, max_wait_ms=2200, wait_for_network=True
-            )
-            post_frame = await self._screencast.capture_frame()
+        done_at_ms = round((time.perf_counter() - self._clock_origin) * 1000.0, 2)
+        if status == "ok" and cmd.action not in ("done", "fail", "point", "mark", "arrow", "note", "clear"):
+            self._last_acted_cmd_id = max(self._last_acted_cmd_id, cmd.cmd_id)
+            if cmd.action == "noop":
+                await asyncio.sleep(0.03)
+                post_frame = await self._screencast.capture_frame()
+            else:
+                await self._screencast.wait_for_settle(
+                    since_ts=t0, min_wait_ms=45, quiet_ms=115, max_wait_ms=2200, wait_for_network=True
+                )
+                post_frame = await self._screencast.capture_frame()
             if pre_frame is not None:
                 visual_diff, _ = frame_diff(pre_frame.thumb, post_frame.thumb)
                 if last_click_px is not None:
@@ -735,6 +786,7 @@ class DuplexBrowserNode:
             based_on_frame_id=cmd.based_on_frame_id,
             executed_at_frame_id=self._screencast.frame_count,
             elapsed_ms=round(elapsed_ms, 1),
+            done_at_ms=done_at_ms,
             scroll_y_before=round(scroll_y_before, 1),
             scroll_y_after=round(scroll_y_after, 1),
             max_scroll_y_after=round(max_scroll_y_after, 1),
@@ -775,21 +827,95 @@ class DuplexBrowserNode:
 
         raise ValueError(f"Missing valid click coordinates in params: {params!r}")
 
+    async def _run_overlay_op(self, op: str, params: dict[str, Any], driver_name: str) -> None:
+        if op == "clear":
+            self._set_hud("VLM SCAN", f"[{driver_name}] clear overlays", "")
+            return
+        if op == "point":
+            px, py, _ = self._resolve_point_and_box(params)
+            self._set_hud(
+                "VLM SCAN",
+                f"[{driver_name}] point({px:.0f}, {py:.0f})",
+                "",
+                clicks=[(px, py, "point", (59, 130, 246))],
+                ephemeral_ttl_sec=3.0,
+            )
+            return
+        if op in ("mark", "arrow"):
+            _, _, box = self._resolve_point_and_box(params)
+            self._set_hud(
+                "VLM SCAN",
+                f"[{driver_name}] {op}",
+                "",
+                boxes=[(*box, op, (59, 130, 246))] if box else None,
+                ephemeral_ttl_sec=3.0,
+            )
+            return
+        if op == "note":
+            px, py, _ = self._resolve_point_and_box(params)
+            txt = str(params.get("text", ""))
+            self._set_hud(
+                "VLM SCAN",
+                f"[{driver_name}] note: {txt}",
+                "",
+                clicks=[(px, py, txt[:24], (16, 185, 129))],
+                ephemeral_ttl_sec=4.0,
+            )
+
     async def _run_atomic_op(self, op: str, params: dict[str, Any]) -> None:
         assert self._screencast is not None
         cdp = self._screencast.cdp
         if op == "click":
-            px, py, _ = self._resolve_point_and_box(params)
+            if "x" in params or "bbox" in params or "point" in params:
+                px, py, _ = self._resolve_point_and_box(params)
+            else:
+                px, py = self._pointer_px
             await self._raw_cdp_click(px, py)
         elif op == "double_click":
-            px, py, _ = self._resolve_point_and_box(params)
+            if "x" in params or "bbox" in params or "point" in params:
+                px, py, _ = self._resolve_point_and_box(params)
+            else:
+                px, py = self._pointer_px
             await self._raw_cdp_click(px, py, click_count=2)
         elif op == "right_click":
-            px, py, _ = self._resolve_point_and_box(params)
+            if "x" in params or "bbox" in params or "point" in params:
+                px, py, _ = self._resolve_point_and_box(params)
+            else:
+                px, py = self._pointer_px
             await self._raw_cdp_click(px, py, button="right")
+        elif op == "middle_click":
+            if "x" in params or "bbox" in params or "point" in params:
+                px, py, _ = self._resolve_point_and_box(params)
+            else:
+                px, py = self._pointer_px
+            await self._raw_cdp_click(px, py, button="middle")
         elif op == "hover":
             px, py, _ = self._resolve_point_and_box(params)
+            self._pointer_px = (px, py)
             await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
+        elif op == "mousedown":
+            if "x" in params or "bbox" in params or "point" in params:
+                px, py, _ = self._resolve_point_and_box(params)
+            else:
+                px, py = self._pointer_px
+            self._pointer_px = (px, py)
+            await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
+            await cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": px, "y": py, "button": "left", "clickCount": 1},
+            )
+            self._held_keys.add("mouse")
+        elif op == "mouseup":
+            if "x" in params or "bbox" in params or "point" in params:
+                px, py, _ = self._resolve_point_and_box(params)
+            else:
+                px, py = self._pointer_px
+            self._pointer_px = (px, py)
+            await cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": px, "y": py, "button": "left", "clickCount": 1},
+            )
+            self._held_keys.discard("mouse")
         elif op == "drag":
             fr = params.get("from", [500, 500])
             to = params.get("to", [500, 500])
@@ -802,6 +928,7 @@ class DuplexBrowserNode:
                 await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x1 + (x2 - x1) * t, "y": y1 + (y2 - y1) * t})
                 await asyncio.sleep(0.015)
             await cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x2, "y": y2, "button": "left", "clickCount": 1})
+            self._pointer_px = (x2, y2)
         elif op == "type":
             px, py, _ = self._resolve_point_and_box(params)
             await self._raw_cdp_click(px, py)
@@ -810,15 +937,50 @@ class DuplexBrowserNode:
             await cdp.send("Input.insertText", {"text": str(params.get("text", ""))})
             if bool(params.get("press_enter", params.get("enter", False))):
                 await self.page.keyboard.press("Enter")
+        elif op == "type_stream":
+            text = str(params.get("text", ""))
+            if text:
+                await cdp.send("Input.insertText", {"text": text})
         elif op == "key":
             await self.page.keyboard.press(str(params.get("key", "Enter")))
+        elif op == "keydown":
+            for k in params.get("keys") or []:
+                await self.page.keyboard.down(str(k))
+                self._held_keys.add(str(k))
+        elif op == "keyup":
+            keys = params.get("keys") or list(self._held_keys)
+            for k in keys:
+                if str(k) == "mouse":
+                    await cdp.send(
+                        "Input.dispatchMouseEvent",
+                        {
+                            "type": "mouseReleased",
+                            "x": self._pointer_px[0],
+                            "y": self._pointer_px[1],
+                            "button": "left",
+                            "clickCount": 1,
+                        },
+                    )
+                else:
+                    await self.page.keyboard.up(str(k))
+                self._held_keys.discard(str(k))
         elif op == "scroll":
+            sx = (
+                (float(params["x"]) / 1000.0) * self.viewport_width
+                if "x" in params
+                else self.viewport_width / 2.0
+            )
+            sy = (
+                (float(params["y"]) / 1000.0) * self.viewport_height
+                if "y" in params
+                else self.viewport_height / 2.0
+            )
             await cdp.send(
                 "Input.dispatchMouseEvent",
                 {
                     "type": "mouseWheel",
-                    "x": self.viewport_width / 2.0,
-                    "y": self.viewport_height / 2.0,
+                    "x": sx,
+                    "y": sy,
                     "deltaX": float(params.get("delta_x", params.get("dx", 0))),
                     "deltaY": float(params.get("delta_y", params.get("dy", 500))),
                 },
@@ -832,6 +994,8 @@ class DuplexBrowserNode:
             if not can_go_back:
                 raise RuntimeError("already at initial page; cannot go back")
             await self.page.go_back(wait_until="domcontentloaded")
+        elif op == "noop":
+            return
         elif op == "wait":
             ms = max(100, min(2000, int(params.get("ms", 350))))
             await asyncio.sleep(ms / 1000.0)
@@ -860,6 +1024,7 @@ class DuplexBrowserNode:
 
     async def _raw_cdp_click(self, px: float, py: float, *, button: str = "left", click_count: int = 1) -> None:
         assert self._screencast is not None
+        self._pointer_px = (px, py)
         cdp = self._screencast.cdp
         await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
         await cdp.send(
@@ -877,7 +1042,13 @@ class DuplexBrowserNode:
             async for raw in self._ws:
                 data = json.loads(raw)
                 mtype = data.get("type")
-                if mtype == "command":
+                if mtype == "stream_op":
+                    sop = StreamOpMessage(**data)
+                    try:
+                        await self._run_atomic_op(sop.action, sop.params)
+                    except Exception:
+                        pass
+                elif mtype == "command":
                     cmd = CommandMessage(**data)
                     if self._current_action_task and not self._current_action_task.done():
                         self._current_action_task.cancel()

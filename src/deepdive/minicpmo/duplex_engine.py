@@ -25,6 +25,7 @@ import numpy as np
 from mlx_vlm import load as mlx_vlm_load
 from PIL import Image
 
+from ..vlm import resolve_local_model_path
 from .audio_stream import AudioChunkResult, StreamingAudioEncoder
 from .stream_decoder import DuplexWindowConfig, MLXStreamDecoder
 from .vision_slice import EncodedVisionFrame, build_vision_embed_sequence, encode_image_slices
@@ -123,7 +124,7 @@ class MiniCPMOStreamEngine:
         if self._model is not None:
             return
         t0 = time.perf_counter()
-        self._model, self._processor = mlx_vlm_load(self.model_id)
+        self._model, self._processor = mlx_vlm_load(resolve_local_model_path(self.model_id))
         self._tokenizer = getattr(self._processor, "tokenizer", self._processor)
         self.decoder = MLXStreamDecoder(
             self._model.language_model,

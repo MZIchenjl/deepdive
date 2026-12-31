@@ -14,23 +14,39 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from ..flashcua.agent_server import FlashCUAAgentServer
+from ..flashcua.profiles import CoordMode, ReasoningEffort
 from ..mall_app import CATALOG, MallFixtureServer
 from ..minicpmo.agent_server import MiniCPMODuplexAgentServer
 from ..minicpmo.duplex_engine import DEFAULT_MINICPMO_MODEL_ID, DuplexTrackMode, MiniCPMOStreamEngine
 from ..minicpmo.stream_decoder import DuplexWindowConfig
-from ..vlm import DEFAULT_MODEL_ID, LocalVLMEngine
+from ..vlm import DEFAULT_MODEL_ID, LocalVLMEngine, discover_lmstudio_models
 from .agent_server import DuplexAgentServer, short_model_name
 from .browser_node import DuplexBrowserNode
+from .livepilot_bus import (
+    LivePilotDuplexServer,
+    MiniCPMO45ForegroundListener,
+    MiniCPMO55ForegroundListener,
+)
 
 console = Console()
 
 
 async def run_duplex_bare_test(
     *,
-    backend: Literal["qwen", "minicpmo"],
+    backend: Literal["qwen", "minicpmo", "flashcua", "livepilot"],
     duplex_mode: DuplexTrackMode,
     model_a_id: str,
     model_b_id: str | None,
+    draft_model_id: str | None = None,
+    draft_block_size: int = 5,
+    effort: ReasoningEffort | None = None,
+    coord_mode: CoordMode | None = None,
+    enable_kv_cache: bool = True,
+    enable_aot_shrink: bool = True,
+    verify_done: bool = True,
+    omni_url: str | None = None,
+    omni_model_id: str = DEFAULT_MINICPMO_MODEL_ID,
     driver: Literal["a", "b"],
     catalog_seed: str,
     target_seed: str | None,
@@ -98,6 +114,8 @@ async def run_duplex_bare_test(
     )
 
     minicpm_server: MiniCPMODuplexAgentServer | None = None
+    flashcua_server: FlashCUAAgentServer | None = None
+    livepilot_server: LivePilotDuplexServer | None = None
     if backend == "minicpmo":
         win_cfg = DuplexWindowConfig(
             sliding_window_mode="basic",
@@ -127,8 +145,79 @@ async def run_duplex_bare_test(
             hd_slices=hd_slices,
         ).start()
         minicpm_server = agent_server
+    elif backend == "flashcua":
+        vlm_a = LocalVLMEngine(
+            model_id=model_a_id,
+            default_max_width=max_width,
+            draft_model_id=draft_model_id,
+            draft_block_size=draft_block_size,
+        )
+        with console.status(f"Loading FlashCUA VLM ({short_model_name(model_a_id)})..."):
+            vlm_a.ensure_loaded()
+        warm_a = vlm_a.warmup()
+        draft_note = (
+            f", draft={short_model_name(draft_model_id)} ({vlm_a.draft_load_ms:.0f}ms, b={draft_block_size})"
+            if draft_model_id
+            else ""
+        )
+        console.print(
+            f"[green]FlashCUA RIL engine ready[/green] "
+            f"(family={vlm_a.family}, load={vlm_a.load_ms:.0f}ms, warmup={warm_a:.0f}ms{draft_note})"
+        )
+        agent_server = await FlashCUAAgentServer(
+            vlm=vlm_a,
+            max_width=max_width,
+            max_steps=max_steps,
+            effort=effort,
+            coord_override=coord_mode,
+            enable_incremental_kv=enable_kv_cache,
+            enable_aot_shrink=enable_aot_shrink,
+            verify_done=verify_done,
+        ).start()
+        flashcua_server = agent_server
+    elif backend == "livepilot":
+        vlm_a = LocalVLMEngine(
+            model_id=model_a_id,
+            default_max_width=max_width,
+            draft_model_id=draft_model_id,
+            draft_block_size=draft_block_size,
+        )
+        with console.status(f"Loading LivePilot Background CUA ({short_model_name(model_a_id)})..."):
+            vlm_a.ensure_loaded()
+        warm_a = vlm_a.warmup()
+        bg_server = FlashCUAAgentServer(
+            vlm=vlm_a,
+            max_width=max_width,
+            max_steps=max_steps,
+            effort=effort,
+            coord_override=coord_mode,
+            enable_incremental_kv=enable_kv_cache,
+            enable_aot_shrink=enable_aot_shrink,
+            verify_done=verify_done,
+        )
+        fg_listener: Any = (
+            MiniCPMO55ForegroundListener(omni_url=omni_url)
+            if omni_url
+            else MiniCPMO45ForegroundListener(model_id=omni_model_id)
+        )
+        with console.status(f"Initializing LivePilot Foreground ({fg_listener.name})..."):
+            agent_server = await LivePilotDuplexServer(
+                foreground=fg_listener,
+                background=bg_server,
+            ).start()
+        livepilot_server = agent_server
+        flashcua_server = bg_server
+        console.print(
+            f"[green]LivePilot Dual-Layer Bus ready[/green] "
+            f"(fg={fg_listener.name}, bg={short_model_name(model_a_id)} load={vlm_a.load_ms:.0f}ms warmup={warm_a:.0f}ms)"
+        )
     else:
-        vlm_a = LocalVLMEngine(model_id=model_a_id, default_max_width=max_width)
+        vlm_a = LocalVLMEngine(
+            model_id=model_a_id,
+            default_max_width=max_width,
+            draft_model_id=draft_model_id,
+            draft_block_size=draft_block_size,
+        )
         with console.status(f"Loading Model A ({short_model_name(model_a_id)})..."):
             vlm_a.ensure_loaded()
         warm_a = vlm_a.warmup()
@@ -276,6 +365,31 @@ async def run_duplex_bare_test(
         if ms.get("audio_chunks_rx"):
             summary.add_row("Audio Chunks Received", str(ms["audio_chunks_rx"]))
 
+    if flashcua_server is not None and flashcua_server.last_session_stats:
+        fs = flashcua_server.last_session_stats
+        summary.add_row("FlashCUA Profile / Coords", f"{fs['profile']} / {fs['coord_mode']} (effort={fs['effort']})")
+        summary.add_row("Speculative Drafter", str(fs["draft_model"]))
+        summary.add_row(
+            "Avg Vision / Prefill / Decode",
+            f"{fs['avg_vision_ms']:.0f} / {fs['avg_prefill_ms']:.0f} / {fs['avg_decode_ms']:.0f} ms",
+        )
+        summary.add_row("Avg TTFT / Turn Total", f"{fs['avg_ttft_ms']:.0f} / {fs['avg_total_ms']:.0f} ms")
+        summary.add_row("RIL-OK / Incremental-KV Turns", f"{fs['ril_ok_turns']}/{fs['turns']} | incKV={fs['inc_kv_turns']}")
+        summary.add_row(
+            "Final KV / AOT Prep→Swap / Prime",
+            f"{fs['final_kv_tokens']} tok | {fs['aot_prepares']}→{fs['aot_swaps']} | prime={fs['prime_hits']}",
+        )
+    if livepilot_server is not None:
+        ls = livepilot_server.last_session_stats
+        ev_texts = " | ".join(
+            f"[{e.kind} {e.latency_ms:.0f}ms] {e.text}" for e in livepilot_server.bus_events
+        )
+        summary.add_row(
+            "LivePilot Foreground / Bus",
+            f"{ls.get('livepilot_foreground')} | audio={ls.get('livepilot_audio_chunks', 0)} chunks | bus_events={ls.get('livepilot_bus_events', 0)}"
+            + (f"\n{ev_texts}" if ev_texts else ""),
+        )
+
     if saved_mp4:
         summary.add_row("Annotated Video", str(saved_mp4.resolve()))
     console.print(summary)
@@ -285,10 +399,25 @@ async def run_duplex_bare_test(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="DeepDive Zero-Prior Full-Duplex Autonomous Web E2E")
-    parser.add_argument("--backend", choices=["auto", "qwen", "minicpmo"], default="auto", help="Inference backend (auto detects MiniCPM-o from --model)")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "qwen", "minicpmo", "flashcua", "livepilot"],
+        default="auto",
+        help="Inference backend (auto detects MiniCPM-o vs VLM; flashcua=RIL+incKV; livepilot=MiniCPM-o fg + FlashCUA bg)",
+    )
+    parser.add_argument("--omni-url", default=None, help="MiniCPM-o 5.5 llama-omni-server URL for livepilot foreground (e.g. http://127.0.0.1:19095)")
+    parser.add_argument("--omni-model", default=DEFAULT_MINICPMO_MODEL_ID, help="Local MLX MiniCPM-o foreground model for livepilot when --omni-url is omitted")
+    parser.add_argument("--list-models", action="store_true", help="List locally installed LM Studio models and exit")
     parser.add_argument("--duplex-mode", choices=["kv_stream", "native_duplex"], default="kv_stream", help="MiniCPM-o streaming track mode")
-    parser.add_argument("--model", "--model-a", dest="model_a", default=None, help="Model A HuggingFace MLX repo ID")
+    parser.add_argument("--model", "--model-a", dest="model_a", default=None, help="Model A local LM Studio name, path, or HF MLX repo ID")
     parser.add_argument("--model-b", default=None, help="Optional Model B repo ID for live side-by-side HUD comparison")
+    parser.add_argument("--draft-model", default=None, help="Optional speculative drafter (e.g. Qwen4-35B-A3B-DFlash2)")
+    parser.add_argument("--draft-block-size", type=int, default=5, help="DFlash2 speculative draft block size (default: 5)")
+    parser.add_argument("--effort", choices=["off", "low", "medium"], default=None, help="FlashCUA reasoning effort override")
+    parser.add_argument("--coord-mode", choices=["pixels", "grid"], default=None, help="FlashCUA coordinate system override")
+    parser.add_argument("--no-kv-cache", action="store_true", help="Disable FlashCUA incremental multimodal KV cache")
+    parser.add_argument("--no-aot-shrink", action="store_true", help="Disable FlashCUA idle-gap AOT history compaction")
+    parser.add_argument("--no-verify-done", action="store_true", help="Disable unbiased visual verification gate on done!")
     parser.add_argument("--driver", choices=["a", "b"], default=None, help="Which model drives the browser when --model-b is set (default: b if --model-b set, else a)")
     parser.add_argument("--catalog-seed", default=None, help="Random seed for mall product order (default: random)")
     parser.add_argument("--target-seed", default=None, help="Random seed for choosing target products (default: random)")
@@ -317,20 +446,36 @@ def main() -> None:
     parser.add_argument("--mic", action="store_true", help="Stream live 16kHz microphone audio chunks upstream")
     args = parser.parse_args()
 
-    resolved_backend: Literal["qwen", "minicpmo"]
+    if args.list_models:
+        tbl = Table(title="Locally Installed LM Studio Models")
+        tbl.add_column("ID", style="cyan")
+        tbl.add_column("Model Type", style="green")
+        tbl.add_column("Architectures")
+        for m in discover_lmstudio_models():
+            tbl.add_row(m["id"], m["model_type"], m["architectures"])
+        console.print(tbl)
+        raise SystemExit(0)
+
+    resolved_backend: Literal["qwen", "minicpmo", "flashcua", "livepilot"]
     if args.backend == "auto":
-        if args.model_a and "minicpm" in args.model_a.lower():
+        if args.model_a and "minicpm-o" in args.model_a.lower():
             resolved_backend = "minicpmo"
         else:
             resolved_backend = "qwen"
     else:
         resolved_backend = args.backend
 
-    model_a = args.model_a or (DEFAULT_MINICPMO_MODEL_ID if resolved_backend == "minicpmo" else DEFAULT_MODEL_ID)
+    model_a = args.model_a or (
+        DEFAULT_MINICPMO_MODEL_ID
+        if resolved_backend == "minicpmo"
+        else ("Qwen4-35B-A3B-MLX-6bit" if resolved_backend in ("flashcua", "livepilot") else DEFAULT_MODEL_ID)
+    )
     driver: Literal["a", "b"] = args.driver or ("b" if args.model_b else "a")
     cat_seed = args.catalog_seed or str(int(time.time()) % 100000)
     if resolved_backend == "minicpmo":
         default_vid = f"reports/videos/minicpmo_{args.duplex_mode}_cat{cat_seed}.mp4"
+    elif resolved_backend in ("flashcua", "livepilot"):
+        default_vid = f"reports/videos/{resolved_backend}_{short_model_name(model_a).lower()}_cat{cat_seed}.mp4"
     else:
         default_vid = f"reports/videos/duplex_compare_cat{cat_seed}.mp4" if args.model_b else f"reports/videos/duplex_cat{cat_seed}.mp4"
     vid = None if args.no_video else (args.video or default_vid)
@@ -341,6 +486,15 @@ def main() -> None:
             duplex_mode=args.duplex_mode,
             model_a_id=model_a,
             model_b_id=args.model_b,
+            draft_model_id=args.draft_model,
+            draft_block_size=args.draft_block_size,
+            effort=args.effort,
+            coord_mode=args.coord_mode,
+            enable_kv_cache=not args.no_kv_cache,
+            enable_aot_shrink=not args.no_aot_shrink,
+            verify_done=not args.no_verify_done,
+            omni_url=args.omni_url,
+            omni_model_id=args.omni_model,
             driver=driver,
             catalog_seed=cat_seed,
             target_seed=args.target_seed,

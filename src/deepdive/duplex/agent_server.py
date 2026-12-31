@@ -118,7 +118,16 @@ def _ack_is_click_no_chg(ack: ActionAckMessage) -> bool:
 
 def short_model_name(repo_id: str) -> str:
     name = repo_id.split("/")[-1]
-    for suffix in ("-Instruct-4bit", "-Instruct-8bit", "-4bit", "-8bit"):
+    for suffix in (
+        "-Instruct-4bit",
+        "-Instruct-8bit",
+        "-MLX-4bit",
+        "-MLX-6bit",
+        "-MLX-8bit",
+        "-4bit",
+        "-6bit",
+        "-8bit",
+    ):
         if name.endswith(suffix):
             name = name[: -len(suffix)]
     return name
@@ -260,6 +269,34 @@ class DuplexAgentServer:
             await self._server.wait_closed()
             self._server = None
 
+    def _build_direct_prompt(
+        self,
+        engine: LocalVLMEngine,
+        system_text: str,
+        user_text: str,
+        *,
+        num_images: int = 1,
+    ) -> str:
+        family = getattr(engine, "family", "generic")
+        if family in ("qwen4", "inkling", "glimmer"):
+            from ..flashcua.profiles import get_profile
+
+            return get_profile(family).format_direct_prompt(
+                system_text,
+                user_text,
+                has_image=(num_images > 0),
+            )
+        messages = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": user_text},
+        ]
+        return apply_chat_template(
+            engine._processor,
+            engine._config,
+            messages,
+            num_images=num_images,
+        )
+
     def _run_one_model(
         self,
         engine: LocalVLMEngine,
@@ -268,18 +305,15 @@ class DuplexAgentServer:
         resized: Image.Image,
         user_text: str,
     ) -> ModelPrediction:
-        messages = [
-            {"role": "system", "content": COMPACT_JSON_SYSTEM_PROMPT},
-            {"role": "user", "content": user_text},
-        ]
-        prompt = apply_chat_template(
-            engine._processor,
-            engine._config,
-            messages,
+        prompt = self._build_direct_prompt(
+            engine,
+            COMPACT_JSON_SYSTEM_PROMPT,
+            user_text,
             num_images=1,
         )
         t0 = time.perf_counter()
         try:
+            spec_kw = engine.speculative_kwargs() if hasattr(engine, "speculative_kwargs") else {}
             res = generate(
                 engine._model,
                 engine._processor,
@@ -289,6 +323,7 @@ class DuplexAgentServer:
                 temperature=0.0,
                 repetition_penalty=1.06,
                 verbose=False,
+                **spec_kw,
             )
             mx.clear_cache()
             vlm_ms = (time.perf_counter() - t0) * 1000.0
@@ -334,15 +369,11 @@ class DuplexAgentServer:
             f"Previous summary: {prev_summary or 'none'}\n"
             f"Steps to fold in:\n" + "\n".join(steps_chunk)
         )
-        messages = [
-            {"role": "system", "content": COMPACT_HISTORY_SYSTEM_PROMPT},
-            {"role": "user", "content": user_msg},
-        ]
         try:
-            prompt = apply_chat_template(
-                engine._processor,
-                engine._config,
-                messages,
+            prompt = self._build_direct_prompt(
+                engine,
+                COMPACT_HISTORY_SYSTEM_PROMPT,
+                user_msg,
                 num_images=0,
             )
             res = generate(
@@ -368,15 +399,11 @@ class DuplexAgentServer:
         engine = self._driver_engine()
         img = Image.open(io.BytesIO(base64.b64decode(frame_msg.jpeg_b64))).convert("RGB")
         full_goal = goal + (f" | Updated directives: {'; '.join(directives)}" if directives else "")
-        messages = [
-            {"role": "system", "content": VERIFY_DONE_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Goal: {full_goal}\nURL: {frame_msg.url}"},
-        ]
         try:
-            prompt = apply_chat_template(
-                engine._processor,
-                engine._config,
-                messages,
+            prompt = self._build_direct_prompt(
+                engine,
+                VERIFY_DONE_SYSTEM_PROMPT,
+                f"Goal: {full_goal}\nURL: {frame_msg.url}",
                 num_images=1,
             )
             res = generate(

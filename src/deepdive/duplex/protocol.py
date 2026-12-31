@@ -29,6 +29,11 @@ class FrameMessage(BaseModel):
     max_scroll_y: float
     viewport_height: int
     jpeg_b64: str
+    # FlashCUA timing & pointer telemetry (backward-compatible defaults)
+    t_cap_ms: float = 0.0
+    last_acted_cmd_id: int = 0
+    pointer_norm: Optional[list[float]] = None
+    held_keys: list[str] = Field(default_factory=list)
 
 
 class ActionAckMessage(BaseModel):
@@ -39,6 +44,7 @@ class ActionAckMessage(BaseModel):
     based_on_frame_id: int
     executed_at_frame_id: int
     elapsed_ms: float
+    done_at_ms: float = 0.0
     scroll_y_before: float = 0.0
     scroll_y_after: float = 0.0
     max_scroll_y_after: float = 0.0
@@ -88,28 +94,43 @@ class ModelPrediction(BaseModel):
     error: str = ""
 
 
+ActionName = Literal[
+    "click",
+    "double_click",
+    "right_click",
+    "middle_click",
+    "hover",
+    "mousedown",
+    "mouseup",
+    "drag",
+    "type",
+    "type_stream",
+    "key",
+    "keydown",
+    "keyup",
+    "scroll",
+    "goto",
+    "back",
+    "wait",
+    "noop",
+    "point",
+    "mark",
+    "arrow",
+    "note",
+    "clear",
+    "batch",
+    "done",
+    "fail",
+]
+
+
 class CommandMessage(BaseModel):
     """Atomic or batched domain-agnostic browser control command emitted autonomously by AI."""
 
     type: Literal["command"] = "command"
     cmd_id: int
     based_on_frame_id: int
-    action: Literal[
-        "click",
-        "double_click",
-        "right_click",
-        "hover",
-        "drag",
-        "type",
-        "key",
-        "scroll",
-        "goto",
-        "back",
-        "wait",
-        "batch",
-        "done",
-        "fail",
-    ]
+    action: ActionName
     params: dict[str, Any] = Field(default_factory=dict)
     thought: str = ""
     memory: str = ""
@@ -120,24 +141,41 @@ class CommandMessage(BaseModel):
     model_b: Optional[ModelPrediction] = None
 
 
+class StreamOpMessage(BaseModel):
+    """FlashCUA-style streaming action/text delta dispatched mid-decode before turn ends."""
+
+    type: Literal["stream_op"] = "stream_op"
+    cmd_id: int
+    seq: int
+    based_on_frame_id: int
+    action: ActionName
+    params: dict[str, Any] = Field(default_factory=dict)
+    final: bool = False
+    driver_name: str = ""
+    ril_text: str = ""
+    vlm_ms: float = 0.0
+
+
 class CancelMessage(BaseModel):
+    """Immediate preemption signal canceling any in-flight browser action."""
+
     type: Literal["cancel"] = "cancel"
-    reason: str = ""
+    reason: str
 
 
 class AgentStateMessage(BaseModel):
+    """Live cognitive telemetry pushed downstream for HUD rendering."""
+
     type: Literal["agent_state"] = "agent_state"
     phase: Literal["observing", "thinking", "acting", "done", "failed"]
-    step: int
-    thought: str = ""
+    step: int = 0
     memory: str = ""
-    detail: str = ""
+    thought: str = ""
     based_on_frame_id: int = 0
     latest_frame_id: int = 0
-    vlm_ms: float = 0.0
+    detail: str = ""
     model_a_name: str = ""
     model_b_name: str = ""
     kv_tokens: int = 0
     listen_count: int = 0
-    evicted_units: int = 0
     duplex_mode: str = ""
